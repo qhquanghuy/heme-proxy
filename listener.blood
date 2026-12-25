@@ -1,0 +1,468 @@
+namespace heme_proxy;
+
+pub struct ProxyCaches {
+    pub secrets: SecretCache
+    pub gcp: GcpTokenCache
+}
+
+pub fn ProxyCaches.new() -> ProxyCaches {
+    ProxyCaches { secrets: SecretCache.new(), gcp: GcpTokenCache.new() }
+}
+
+/// Splits a validated listen address into BoundServer's IPv4 host-order word and port.
+pub fn listen_addr_parts(addr: str) -> Option<(u32, u16)> {
+    let sa: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse(addr)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    match sa {
+        .V4 { ip, port } => Option.Some((ip.bits(), port)),
+        .V6 { .. } => Option.None,
+    }
+}
+
+priv fn parse_header_lines(rx: [u8], lines: std.bytes.Span) -> Vec<Header> {
+    let out: Vec<Header> = Vec.new()
+    let start: u64 = lines.off.to_u64()
+    let end: u64 = start + lines.len.to_u64()
+    if end > rx.len { return out }
+    let pos: u64 = start
+    loop {
+        if pos >= end { break }
+        // Skip an empty separator line if present in the span.
+        if rx[pos] == 13u8 || rx[pos] == 10u8 {
+            pos = pos + 1u64
+            continue
+        }
+        let cr: u64 = pos
+        while cr < end && rx[cr] != 13u8 && rx[cr] != 10u8 { cr = cr + 1u64 }
+        let colon: u64 = pos
+        while colon < cr && rx[colon] != 58u8 { colon = colon + 1u64 }
+        if colon > pos && colon < cr {
+            let vstart: u64 = colon + 1u64
+            let vend: u64 = cr
+            while vstart < vend && (rx[vstart] == 32u8 || rx[vstart] == 9u8) { vstart = vstart + 1u64 }
+            while vend > vstart && (rx[vend - 1u64] == 32u8 || rx[vend - 1u64] == 9u8) { vend = vend - 1u64 }
+            let name: str = std.bytes.to_str(rx[pos..colon]) ?? ""
+            let value: str = std.bytes.to_str(rx[vstart..vend]) ?? ""
+            if name.len() > 0u64 {
+                out.push(Header { name, value })
+            }
+        }
+        let next: u64 = cr
+        while next < end && (rx[next] == 13u8 || rx[next] == 10u8) { next = next + 1u64 }
+        pos = next
+    }
+    out
+}
+
+priv fn split_host_port(raw: str, tls: bool) -> Option<(str, u16)> {
+    let host_text: str = raw.trim()
+    if host_text.len() == 0u64 { return Option.None }
+    let default_port: u16 = if tls { 443u16 } else { 80u16 }
+    let bytes: [u8] = host_text
+    if bytes[0] == 91u8 {
+        // Bracketed IPv6 literal: keep brackets for URL and SNI matching.
+        let close: u64 = loop (i: u64 = 1u64) {
+            if i >= bytes.len { break bytes.len }
+            if bytes[i] == 93u8 { break i }
+            continue(i + 1u64)
+        }
+        if close >= bytes.len { return Option.None }
+        let host: str = host_text[0u64..close + 1u64].clone()
+        if close + 1u64 < bytes.len {
+            if bytes[close + 1u64] != 58u8 { return Option.None }
+            let port_text: str = host_text[close + 2u64..bytes.len].clone()
+            let port: u64 = try { std.num.parse_u64(port_text)? } catch {
+                std.Malformed { .. } => return Option.None,
+                std.Overflow { .. } => return Option.None,
+            }
+            if port == 0u64 || port > 65535u64 { return Option.None }
+            return Option.Some((host, port.to_u16()))
+        }
+        return Option.Some((host, default_port))
+    }
+    let last_colon: u64 = loop (i: u64 = bytes.len) {
+        if i == 0u64 { break 0u64 }
+        if bytes[i - 1u64] == 58u8 { break i - 1u64 }
+        continue(i - 1u64)
+    }
+    // Only treat the suffix as a port when it is a valid number; other colons are invalid host syntax.
+    let has_colon: bool = loop (i: u64 = 0u64) {
+        if i >= bytes.len { break false }
+        if bytes[i] == 58u8 { break true }
+        continue(i + 1u64)
+    }
+    if !has_colon {
+        return Option.Some((host_text.clone(), default_port))
+    }
+    let port_text: str = host_text[last_colon + 1u64..bytes.len].clone()
+    let port: u64 = try { std.num.parse_u64(port_text)? } catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
+    }
+    if port == 0u64 || port > 65535u64 || last_colon == 0u64 { return Option.None }
+    let host: str = host_text[0u64..last_colon].clone()
+    Option.Some((host, port.to_u16()))
+}
+
+priv fn parse_proxy_request(req: http.Request, tls: bool) -> Option<Req> {
+    let rx: [u8] = req.rx.view_of()
+    let method: str = http.method_name(http.Request.method(req))
+    let path: str = http.path(rx, req.head)
+    let query: str = http.query_text(rx, req.head)
+    let Option.Some(raw_host) = req.header("Host") else { return Option.None }
+    let Option.Some(parts) = split_host_port(raw_host, tls) else { return Option.None }
+    let (host, port): (str, u16) = parts
+    let headers: Vec<Header> = parse_header_lines(rx, req.head.headers)
+    let body: Vec<u8> = std.slice.to_vec(req.body_bytes())
+    let proxy_req: Req = Req.simple(host, method, path, tls)
+    proxy_req.port = port
+    proxy_req.query = query
+    proxy_req.headers = headers
+    proxy_req.body = body
+    Option.Some(proxy_req)
+}
+
+priv fn response_from_upstream(move up: UpstreamResponse) -> http.Response {
+    let content_type: str = ""
+    let headers: str = ""
+    for i in 0..up.headers.len() {
+        let lower: str = std.text.lower(up.headers[i].name)
+        if lower == "content-type" {
+            content_type = up.headers[i].value.clone()
+        } else {
+            headers.push(up.headers[i].name)
+            headers.push(": ")
+            headers.push(up.headers[i].value)
+            headers.push("\r\n")
+        }
+    }
+    let no_body_status: bool = up.status == 204u16 || up.status == 304u16
+    if content_type.len() == 0u64 && !no_body_status {
+        content_type = "application/octet-stream"
+    }
+    let body: http.Body = if no_body_status { http.Body.Empty } else { http.Body.Bytes(up.body) }
+    http.Response {
+        status: up.status,
+        content_type,
+        headers,
+        body,
+    }
+}
+
+priv fn bump_metrics(
+    metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+    rejected: bool,
+) {
+    std.sync.Shared.with_mutex<MetricsState, ()>(metrics, |mut st: MetricsState| -> () {
+        st.requests_total = st.requests_total + 1u64
+        if rejected {
+            st.rejected_total = st.rejected_total + 1u64
+        }
+    })
+}
+
+priv fn release_caches(move caches: std.sync.Mutex<ProxyCaches>) {
+    let _ = std.sync.Mutex.into_inner<ProxyCaches>(move caches)
+}
+
+priv fn prepare_caches(
+    mut caches: ProxyCaches,
+    cfg: Config,
+    host: str,
+    method: str,
+    path: str,
+    tls: bool,
+) -> (Option<str>, Vec<SecretSwap>, Vec<str>)
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let gcp_token: Option<str> = prepare_gcp_token(
+        mut caches.gcp,
+        cfg.gcp_auth,
+        host,
+        method,
+        path,
+        tls,
+    )
+    let (swaps, unavailable): (Vec<SecretSwap>, Vec<str>) = resolve_active_swaps(
+        mut caches.secrets,
+        cfg.secrets,
+        host,
+        method,
+        path,
+        tls,
+    )
+    (gcp_token, swaps, unavailable)
+}
+
+priv fn handle_proxy_request(
+    cfg: Config,
+    metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+    caches: std.sync.Mutex<ProxyCaches>,
+    tls: bool,
+    mut req: http.Request,
+) -> http.Outcome needs { http.Client, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let start_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let method: str = http.method_name(http.Request.method(req))
+    let path: str = http.path(req.rx.view_of(), req.head)
+    let trace: AuditTrace = AuditTrace.empty()
+    let parsed: Option<Req> = parse_proxy_request(req, tls)
+    let Option.Some(proxy_req) = parsed else {
+        let duration_ms: u64 = (std.sys.Clock.now() / 1_000_000u64).saturating_sub(start_ms)
+        let _ = write_entry("", method, path, trace, 400u16, duration_ms, "bad_host")
+        bump_metrics(metrics, true)
+        let response: http.Response = http.Response.text(400u16, "bad host\n")
+        return http.Outcome.Reply(response)
+    }
+    let prep: (Option<str>, Vec<SecretSwap>, Vec<str>) = std.sync.Mutex.with<
+        ProxyCaches,
+        (Option<str>, Vec<SecretSwap>, Vec<str>),
+    >(caches, |mut c: ProxyCaches| -> (Option<str>, Vec<SecretSwap>, Vec<str>) {
+        prepare_caches(mut c, cfg, proxy_req.host, proxy_req.method, proxy_req.path, proxy_req.tls)
+    })
+    let (gcp_token, swaps, unavailable): (Option<str>, Vec<SecretSwap>, Vec<str>) = prep
+    let (out_req, outcome): (Req, Outcome) = run_request(
+        cfg.allowlist,
+        cfg.gcp_auth,
+        gcp_token,
+        swaps,
+        unavailable,
+        move proxy_req,
+        mut trace,
+    )
+    let rejected_by: str = ""
+    let response: http.Response = match outcome {
+        Outcome.Stub { status, content_type, body } => http.Response {
+            status,
+            content_type,
+            headers: "",
+            body: http.Body.Text(body),
+        },
+        Outcome.Reject { status, reason } => {
+            rejected_by = reason.clone()
+            http.Response.text(status, "${reason}\n")
+        }
+        Outcome.Continue => {
+            let up_res: Result<UpstreamResponse, UpstreamError> = try forward_request(out_req, cfg.proxy)
+            match up_res {
+                Result.Ok(up) => response_from_upstream(move up),
+                Result.Err(err) => {
+                    rejected_by = err.reason.clone()
+                    http.Response.text(err.status, "${err.reason}\n")
+                }
+            }
+        }
+    }
+    let status_code: u16 = response.status
+    let duration_ms: u64 = (std.sys.Clock.now() / 1_000_000u64).saturating_sub(start_ms)
+    let _ = write_entry(out_req.host, out_req.method, out_req.path, trace, status_code, duration_ms, rejected_by)
+    bump_metrics(metrics, rejected_by.len() > 0u64)
+    http.Outcome.Reply(response)
+}
+
+/// Catch-all reverse proxy exchange used by both the HTTP and HTTPS listeners.
+pub layer ProxyExchange(
+    cfg: Config,
+    metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+    tls: bool,
+): http.Exchange needs { http.Client, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let caches: std.sync.Mutex<ProxyCaches> = std.sync.Mutex.new<ProxyCaches>(ProxyCaches.new())
+    defer release_caches(move caches)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/*rest", 0u32)?
+        b.add(http.Method.Head, "/*rest", 1u32)?
+        b.add(http.Method.Post, "/*rest", 2u32)?
+        b.add(http.Method.Put, "/*rest", 3u32)?
+        b.add(http.Method.Delete, "/*rest", 4u32)?
+        b.add(http.Method.Patch, "/*rest", 5u32)?
+        b.add(http.Method.Options, "/*rest", 6u32)?
+        b.add(http.Method.Trace, "/*rest", 7u32)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        handle_proxy_request(cfg, metrics, caches, tls, mut req)
+    }
+}
+
+pub fn run_http_server(
+    cfg: Config,
+    metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+) -> u8 needs {
+    http.Client, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio,
+    std.sys.Net, std.sys.Poll,
+} {
+    let Option.Some(parts) = listen_addr_parts(cfg.proxy.http_listen) else {
+        std.sys.Stdio.eprintln("heme-proxy: unsupported http_listen address")
+        return 1
+    }
+    let (addr, port): (u32, u16) = parts
+    let (srv, handle): (http.BoundServer, http.ServerHandle) = try {
+        http.BoundServer.bind(http.ServerConfig {
+            addr,
+            port,
+            config: http.Config { max_body: cfg.proxy.max_request_body_bytes },
+            drain_ms: 5000u64,
+        })?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("heme-proxy: could not bind http listener")
+            return 1
+        }
+    }
+    defer handle.release()
+    let run_res: bool = try {
+        provide {
+            ProxyExchange(cfg, metrics, false),
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            srv.run()?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        e => {
+            std.sys.Stdio.eprintln("heme-proxy: http server error: $e")
+            false
+        }
+    }
+    if run_res { 0u8 } else { 1u8 }
+}
+
+pub fn run_https_server(
+    cfg: Config,
+    metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+) -> u8 needs {
+    http.Client, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio,
+    std.sys.Net, std.sys.Poll,
+} {
+    let Option.Some(parts) = listen_addr_parts(cfg.proxy.https_listen) else {
+        std.sys.Stdio.eprintln("heme-proxy: unsupported https_listen address")
+        return 1
+    }
+    let (addr, port): (u32, u16) = parts
+    let ca_cert: Vec<u8> = try {
+        std.sys.Fs.read(cfg.tls.ca_cert)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("heme-proxy: could not read tls.ca_cert")
+            return 1
+        }
+    }
+    let ca_key: Vec<u8> = try {
+        std.sys.Fs.read(cfg.tls.ca_key)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("heme-proxy: could not read tls.ca_key")
+            return 1
+        }
+    }
+    let loaded: LoadedCa = try {
+        load_ca(ca_cert, ca_key)?
+    } catch {
+        CertsError { .. } => {
+            std.sys.Stdio.eprintln("heme-proxy: invalid CA certificate or key")
+            return 1
+        }
+    }
+    let now = std.sys.Clock.wall()
+    let hours: i64 = cfg.tls.leaf_expiry_hours.to_i64()
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.add(now, std.time.seconds(-3600i64)) ?? now,
+        not_after: std.time.add(now, std.time.seconds(hours * 3600i64)) ?? now,
+    }
+    let hosts: Vec<str> = distinct_hosts(cfg.allowlist.rules)
+    let ids: Vec<tls.ServerIdentity> = try {
+        build_identities(loaded, hosts, validity)?
+    } catch {
+        CertsError { .. } => {
+            std.sys.Stdio.eprintln("heme-proxy: could not build leaf identities")
+            return 1
+        }
+    }
+    let tls_cfg: tls.ServerConfig = tls.ServerConfig { identities: ids, alpn: ["http/1.1"] }
+    let tls_srv: tls.TlsServer = try {
+        tls.TlsServer.from_config(move tls_cfg)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("heme-proxy: invalid TLS server configuration: $e")
+            return 1
+        }
+    }
+    let (srv, handle): (http.BoundServer, http.ServerHandle) = try {
+        http.BoundServer.bind(http.ServerConfig {
+            addr,
+            port,
+            config: http.Config { max_body: cfg.proxy.max_request_body_bytes },
+            drain_ms: 5000u64,
+        })?
+    } catch {
+        std.sys.IoError { .. } => {
+            tls.TlsServer.close(move tls_srv)
+            std.sys.Stdio.eprintln("heme-proxy: could not bind https listener")
+            return 1
+        }
+    }
+    defer handle.release()
+    let run_res: bool = try {
+        provide {
+            ProxyExchange(cfg, metrics, true),
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            srv.run_tls(move tls_srv)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        e => {
+            std.sys.Stdio.eprintln("heme-proxy: https server error: $e")
+            false
+        }
+    }
+    if run_res { 0u8 } else { 1u8 }
+}
+
+pub fn run_metrics_server(
+    cfg: Config,
+    metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    let sa: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse(cfg.metrics.listen)?
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("heme-proxy: bad metrics.listen address")
+            return 1
+        }
+    }
+    let listener: std.os.Fd = try {
+        std.sys.Net.listen(sa, std.sys.ListenOptions { backlog: 64 })?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("heme-proxy: could not bind metrics listener")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    loop {
+        let conn: std.os.Fd = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        let _ = try {
+            serve_metrics_conn(conn, metrics)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+    0u8
+}

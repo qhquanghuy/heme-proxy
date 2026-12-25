@@ -1,0 +1,85 @@
+namespace heme_proxy;
+
+@derive(std.Eq, Copy)
+pub struct MetricsState {
+    pub requests_total: u64 = 0u64,
+    pub rejected_total: u64 = 0u64,
+}
+
+pub fn MetricsState.new() -> MetricsState {
+    MetricsState {}
+}
+
+/// Prometheus text exposition for the minimal proxy counters.
+pub fn metrics_render(state: MetricsState) -> str {
+    let out: str = "# HELP heme_requests_total Total requests handled by heme-proxy\n"
+    out.push("# TYPE heme_requests_total counter\n")
+    out.push("heme_requests_total ${state.requests_total}\n")
+    out.push("# HELP heme_rejected_total Total requests rejected by heme-proxy\n")
+    out.push("# TYPE heme_rejected_total counter\n")
+    out.push("heme_rejected_total ${state.rejected_total}\n")
+    out
+}
+
+/// Pure routing for the metrics listener: GET /metrics only, 404 otherwise.
+pub fn metrics_handle(method: str, path: str, state: MetricsState) -> (u16, str, str) {
+    if method == "GET" && path == "/metrics" {
+        (200u16, "text/plain; version=0.0.4", metrics_render(state))
+    } else {
+        (404u16, "text/plain; charset=utf-8", "not found\n")
+    }
+}
+
+priv fn metrics_find_head_end(rx: [u8]) -> Option<u64> {
+    if rx.len < 4u64 { return Option.None }
+    let last: u64 = rx.len - 3u64
+    for i in 0..last {
+        if rx[i] == 13u8 && rx[i + 1u64] == 10u8 && rx[i + 2u64] == 13u8 && rx[i + 3u64] == 10u8 {
+            return Option.Some(i + 4u64)
+        }
+    }
+    Option.None
+}
+
+priv fn metrics_request_line(head: str) -> (str, str) {
+    for line in head.lines() {
+        let parts: Vec<str> = std.text.split_whitespace(line)
+        if parts.len() >= 2u64 {
+            return (parts[0].clone(), metrics_strip_query(parts[1]))
+        }
+        break
+    }
+    ("", "")
+}
+
+priv fn metrics_strip_query(target: str) -> str {
+    let bytes: [u8] = target
+    for i in 0..bytes.len {
+        if bytes[i] == 63u8 {
+            return target[0u64..i].clone()
+        }
+    }
+    target.clone()
+}
+
+/// Edge handler for one plain HTTP metrics connection; closes with Connection: close semantics.
+pub fn serve_metrics_conn(
+    conn: std.os.Fd,
+    metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = std.sys.Net.recv_upto(conn, mut rx, 8192u64)?
+        if got == 0u64 { return }
+        if metrics_find_head_end(rx.view_of()) is Option.Some(_) { break }
+        if rx.len() >= 16_384u64 { break }
+    }
+    let head: str = std.bytes.to_str(rx.view_of()) ?? ""
+    let (method, path): (str, str) = metrics_request_line(head)
+    let state: MetricsState = std.sync.Shared.with_mutex(metrics, |mut st: MetricsState| -> MetricsState { st })
+    let (status, content_type, body): (u16, str, str) = metrics_handle(method, path, state)
+    let reason: str = if status == 200u16 { "OK" } else { "Not Found" }
+    let response: str = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let tx: Vec<u8> = std.bytes.of_str(response)
+    std.sys.Net.send(conn, tx.view_of())?
+}

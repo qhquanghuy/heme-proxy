@@ -26,6 +26,7 @@ pub struct TlsConfig {
     pub ca_cert: str
     pub ca_key: str
     pub leaf_expiry_hours: u64
+    pub upstream_ca: str = ""
 }
 
 @derive(std.Eq)
@@ -256,11 +257,12 @@ priv fn parse_proxy(v: toml.Value) -> ProxyConfig fails { ConfigError } {
 }
 
 priv fn parse_tls(v: toml.Value) -> TlsConfig fails { ConfigError } {
-    check_keys(v, "tls", ["ca_cert", "ca_key", "leaf_expiry_hours"])?
+    check_keys(v, "tls", ["ca_cert", "ca_key", "leaf_expiry_hours", "upstream_ca"])?
     TlsConfig {
         ca_cert: req_str(v, "ca_cert", "tls")?,
         ca_key: req_str(v, "ca_key", "tls")?,
         leaf_expiry_hours: opt_u64(v, "leaf_expiry_hours", 72u64, "tls")?,
+        upstream_ca: opt_str(v, "upstream_ca", ""),
     }
 }
 
@@ -511,5 +513,8 @@ pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { ConfigError
     let cfg: Config = parse_config(text)?
     ensure_readable(cfg.tls.ca_cert, "tls.ca_cert")?
     ensure_readable(cfg.tls.ca_key, "tls.ca_key")?
+    if cfg.tls.upstream_ca.len() > 0u64 {
+        ensure_readable(cfg.tls.upstream_ca, "tls.upstream_ca")?
+    }
     cfg
 }

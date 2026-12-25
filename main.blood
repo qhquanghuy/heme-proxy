@@ -7,32 +7,205 @@ priv const HANDSHAKE_POLL_SLICE_NS: u64 = 100_000_000u64
 priv const STREAM_WAIT_NS: u64 = 5_000_000_000u64
 priv const CA_PATH: str = "/tmp/opencode/ca.crt"
 
-pub fn main() -> u8 needs { std.sys.Host } {
-    let .Some(cmd) = std.sys.Env.arg(0) else {
-        usage()
-        return 2
+priv const DEFAULT_CONFIG: str = "./heme-proxy.toml"
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let cmd_opt: Option<str> = std.sys.Env.arg(0)
+        match cmd_opt {
+            Option.None => run_proxy_mode(DEFAULT_CONFIG),
+            Option.Some(cmd) => {
+                if cmd == "--config" {
+                    match std.sys.Env.arg(1) {
+                        Option.Some(path) => run_proxy_mode(path),
+                        Option.None => {
+                            usage()
+                            2
+                        }
+                    }
+                } else if cmd == "generate-ca" {
+                    match std.sys.Env.arg(1) {
+                        Option.Some(flag) => {
+                            if flag != "--outdir" {
+                                usage()
+                                return 2
+                            }
+                            match std.sys.Env.arg(2) {
+                                Option.Some(dir) => run_generate_ca(dir),
+                                Option.None => {
+                                    usage()
+                                    2
+                                }
+                            }
+                        }
+                        Option.None => {
+                            usage()
+                            2
+                        }
+                    }
+                } else if cmd == "spike" {
+                    match std.sys.Env.arg(1) {
+                        Option.Some(flag) => {
+                            if flag != "--listen" {
+                                usage()
+                                return 2
+                            }
+                            match std.sys.Env.arg(2) {
+                                Option.Some(addr) => run_spike(addr),
+                                Option.None => {
+                                    usage()
+                                    2
+                                }
+                            }
+                        }
+                        Option.None => {
+                            usage()
+                            2
+                        }
+                    }
+                } else {
+                    usage()
+                    2
+                }
+            }
+        }
     }
-    if cmd != "spike" {
-        usage()
-        return 2
-    }
-    let .Some(flag) = std.sys.Env.arg(1) else {
-        usage()
-        return 2
-    }
-    if flag != "--listen" {
-        usage()
-        return 2
-    }
-    let .Some(addr) = std.sys.Env.arg(2) else {
-        usage()
-        return 2
-    }
-    run_spike(addr)
 }
 
 priv fn usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: heme-proxy spike --listen 127.0.0.1:9443")
+    std.sys.Stdio.eprintln("usage: heme-proxy [--config path.toml] | generate-ca --outdir DIR | spike --listen ADDR")
+}
+
+priv fn run_generate_ca(outdir: str) -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.wall()
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.add(now, std.time.seconds(-3600i64)) ?? now,
+        not_after: std.time.add(now, std.time.seconds(10i64 * 365i64 * 24i64 * 3600i64)) ?? now,
+    }
+    let ca: GeneratedCa = generate_ca("heme-proxy CA", validity) catch {
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("heme-proxy: random unavailable")
+            return 1
+        }
+        tls.CertWriteError.BadKey => {
+            std.sys.Stdio.eprintln("heme-proxy: CA key invalid")
+            return 1
+        }
+        tls.CertWriteError.InvalidSerial => {
+            std.sys.Stdio.eprintln("heme-proxy: CA serial invalid")
+            return 1
+        }
+        tls.CertWriteError.InvalidValidity => {
+            std.sys.Stdio.eprintln("heme-proxy: CA validity invalid")
+            return 1
+        }
+        e => {
+            std.sys.Stdio.eprintln("heme-proxy: CA generation failed: $e")
+            return 1
+        }
+    }
+    std.sys.Fs.make_dir_all(outdir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("heme-proxy: could not create outdir '$outdir'")
+            return 1
+        }
+    }
+    let cert_path: str = std.path.join(outdir, "ca.crt")
+    let key_path: str = std.path.join(outdir, "ca.key")
+    std.sys.Fs.write(cert_path, ca.cert_pem) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("heme-proxy: could not write '$cert_path'")
+            return 1
+        }
+    }
+    std.sys.Fs.write(key_path, ca.key_pem) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("heme-proxy: could not write '$key_path'")
+            return 1
+        }
+    }
+    std.sys.Stdio.eprintln("heme-proxy: wrote $cert_path and $key_path")
+    0
+}
+
+priv fn run_proxy_mode(path: str) -> u8 needs {
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio,
+    std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks,
+} {
+    let cfg: Config = try {
+        load_config(path)?
+    } catch {
+        ConfigError { message } => {
+            std.sys.Stdio.eprintln("heme-proxy: config error: $message")
+            return 2
+        }
+    }
+    if listen_addr_parts(cfg.proxy.http_listen) is Option.None || listen_addr_parts(cfg.proxy.https_listen) is Option.None {
+        std.sys.Stdio.eprintln("heme-proxy: only IPv4 listen addresses are supported")
+        return 2
+    }
+    let signals: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("heme-proxy: could not open signal watcher")
+            return 1
+        }
+    }
+    let metrics: std.sync.Shared<std.sync.Mutex<MetricsState>> = std.sync.Shared.new_mutex<MetricsState>(MetricsState.new())
+    let exit_code: u8 = provide {
+            ExtraTlsRoots(cfg.tls.upstream_ca),
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            scope {
+                let token = std.tasks.scope_token()
+                let http_task: std.tasks.Task<u8, std.tasks.NoError> = fork {
+                    run_http_server(cfg, metrics)
+                }
+                let https_task: std.tasks.Task<u8, std.tasks.NoError> = fork {
+                    run_https_server(cfg, metrics)
+                }
+                let metrics_task: std.tasks.Task<u8, std.tasks.NoError> = fork {
+                    run_metrics_server(cfg, metrics)
+                }
+                std.sys.Stdio.eprintln("heme-proxy: listening http=${cfg.proxy.http_listen} https=${cfg.proxy.https_listen} metrics=${cfg.metrics.listen}")
+                let _sig: Option<std.sys.Signal> = try {
+                    std.sys.Signals.wait(signals, Option.None)?
+                } catch {
+                    std.sys.IoError { .. } => Option.None,
+                }
+                std.tasks.CancelToken.cancel(token)
+                let _ = match std.tasks.Task.join<u8, std.tasks.NoError>(move http_task) {
+                    .Ok(_) => true,
+                    .Err { .. } => false,
+                }
+                let _ = match std.tasks.Task.join<u8, std.tasks.NoError>(move https_task) {
+                    .Ok(_) => true,
+                    .Err { .. } => false,
+                }
+                let _ = match std.tasks.Task.join<u8, std.tasks.NoError>(move metrics_task) {
+                    .Ok(_) => true,
+                    .Err { .. } => false,
+                }
+            }
+            0u8
+        }
+    let _ = try {
+        signals.close()?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sync.Shared.release_mutex(move metrics)
+    exit_code
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } {

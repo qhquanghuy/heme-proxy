@@ -51,3 +51,27 @@
   `distinct_hosts`; HTTPS handshakes to hosts covered only by `*` fail SNI matching.
 - CA key is loaded from PKCS#8 PEM by walking PrivateKeyInfo with `tls.DerReader` to the
   P-256 ECPrivateKey scalar (no raw-key config fallback needed).
+
+## §8 P1 implementation notes
+
+- HTTP/HTTPS servers use `http.Exchange` with catch-all `/*rest` routes on
+  `http.BoundServer` (`run` / `run_tls`) so request parsing, keep-alive, chunked bodies,
+  and concurrent connections come from `pkg/http`. Listeners bind IPv4 only because
+  `http.ServerConfig.addr` is a `u32`; IPv6 listen addresses are rejected at startup.
+- SNI is not peeked from the ClientHello (no public peek/inject API on `tls.io`); the
+  audit host and upstream target come from the Host header, and TLS default-deny still
+  comes from identity-name matching. A host can therefore appear in audit with a
+  different TLS identity only if it separately passes the allowlist.
+- Upstream uses `ClientFetch` with `allow_http: true` (plain HTTP listener support) and
+  `allow_private_ips: true`; the proxy's own resolved-IP deny-CIDR check is the policy
+  gate. `ClientFetch` still rejects cleartext/private addresses on its own otherwise;
+  note this differs from the plan's "allow_private_ips only in the TEST layer".
+- Added optional `tls.upstream_ca` PEM path appended to host TLS roots via
+  `ExtraTlsRoots`; `std.sys.TlsRoots.Live` ignores env CA files, and the smoke test's
+  local HTTPS echo needs a custom upstream CA. Empty value keeps system roots only.
+- P1 upstream responses are buffered (bounded by `proxy.max_request_body_bytes`); SSE
+  streaming passthrough remains for the streaming milestone.
+- Allowlist warn mode records transform action `warn`; the top-level audit `action`
+  becomes `warn` while continuing to upstream.
+- Metrics listener is a small blocking plain-HTTP loop; counters are
+  `std.sync.Shared<Mutex<MetricsState>>` shared by the HTTP, HTTPS, and metrics servers.

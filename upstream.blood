@@ -241,3 +241,23 @@ pub fn forward_request(
     }
     UpstreamResponse { status: resp.status, headers: out_headers, body: resp.body.clone() }
 }
+
+/// Optional extra upstream trust PEM appended to host roots (for local/private upstream CAs).
+pub layer ExtraTlsRoots(extra_ca: str): std.sys.TlsRoots needs { std.sys.TlsRoots, std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let base: std.sys.RootSource = std.sys.TlsRoots.system_roots()?
+        if extra_ca.len() == 0u64 { return base }
+        let extra: Vec<u8> = std.sys.Fs.read(extra_ca)?
+        match move base {
+            .Pem { bytes } => {
+                bytes.push_bytes(extra.view_of())
+                .Pem { bytes }
+            }
+            .Der { .. } => {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                out.push_bytes(extra.view_of())
+                .Pem { bytes: out }
+            }
+        }
+    }
+}

@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Local end-to-end smoke test: builds nothing, uses ./heme_proxy and Nix-provided tools.
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+proxy="$repo_root/heme_proxy"
+[[ -x "$proxy" ]] || { echo "smoke: build first (blood build)" >&2; exit 2; }
+command -v curl >/dev/null || { echo "smoke: curl not found" >&2; exit 2; }
+command -v openssl >/dev/null || { echo "smoke: openssl not found" >&2; exit 2; }
+
+if command -v python3 >/dev/null 2>&1; then
+  py=(python3)
+else
+  py=(nix shell nixpkgs#python3 --command python3)
+fi
+
+d=$(mktemp -d "${TMPDIR:-/tmp}/heme-proxy-smoke.XXXXXX")
+echo_pid=""
+proxy_pid=""
+cleanup() {
+  [[ -n "$proxy_pid" ]] && kill -TERM "$proxy_pid" 2>/dev/null || true
+  [[ -n "$echo_pid" ]] && kill "$echo_pid" 2>/dev/null || true
+  wait "$proxy_pid" 2>/dev/null || true
+  wait "$echo_pid" 2>/dev/null || true
+  rm -rf "$d"
+}
+trap cleanup EXIT
+
+target_port=18443
+https_port=19443
+http_port=19080
+metrics_port=19090
+dummy='smoke-dummy-openrouter-key'
+real='smoke-real-openrouter-key'
+
+"$proxy" generate-ca --outdir "$d/ca" >/dev/null
+
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout "$d/server.key" -out "$d/server.csr" -subj "/CN=localhost" >/dev/null 2>&1
+printf 'subjectAltName=DNS:localhost\n' >"$d/ext.cnf"
+openssl x509 -req -in "$d/server.csr" -CA "$d/ca/ca.crt" -CAkey "$d/ca/ca.key" \
+  -CAcreateserial -out "$d/server.crt" -days 1 -extfile "$d/ext.cnf" >/dev/null 2>&1
+
+printf '%s' "$real" >"$d/real-openrouter"
+printf '%s' '{"type":"authorized_user","client_id":"cid","client_secret":"sec","refresh_token":"ref"}' >"$d/adc.json"
+
+cat >"$d/echo.py" <<'PY'
+import json, socket, ssl, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def _handle(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+        out = json.dumps({"method": self.command, "path": self.path,
+                          "authorization": self.headers.get("Authorization"),
+                          "body": body.decode("utf-8", "replace")}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+    do_GET = do_POST = do_PATCH = do_DELETE = _handle
+    def log_message(self, fmt, *args):
+        pass
+
+port, cert, key = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+server = HTTPServer(("127.0.0.1", port), Handler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+server.socket = ctx.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+PY
+
+cat >"$d/config.toml" <<EOF
+[proxy]
+http_listen = "127.0.0.1:${http_port}"
+https_listen = "127.0.0.1:${https_port}"
+max_request_body_bytes = 1048576
+upstream_response_header_timeout_ms = 60000
+upstream_deny_cidrs = []
+
+[tls]
+ca_cert = "$d/ca/ca.crt"
+ca_key = "$d/ca/ca.key"
+leaf_expiry_hours = 72
+upstream_ca = "$d/ca/ca.crt"
+
+[metrics]
+listen = "127.0.0.1:${metrics_port}"
+
+[log]
+level = "info"
+
+[allowlist]
+warn = true
+[[allowlist.rules]]
+host = "localhost"
+paths = ["/api/v1/*"]
+[[allowlist.rules]]
+host = "oauth2.googleapis.com"
+methods = ["POST"]
+paths = ["/token"]
+
+[[secrets]]
+name = "openrouter"
+proxy_value = "${dummy}"
+match_headers = ["Authorization"]
+require = true
+source = { type = "file", path = "$d/real-openrouter", ttl = "1m" }
+[[secrets.rules]]
+host = "localhost"
+paths = ["/api/v1/*"]
+require_tls = true
+
+[[gcp_auth]]
+adc_path = "$d/adc.json"
+scopes = ["https://www.googleapis.com/auth/cloud-platform.readonly"]
+[[gcp_auth.rules]]
+host = "oauth2.googleapis.com"
+require_tls = true
+EOF
+
+"${py[@]}" "$d/echo.py" "$target_port" "$d/server.crt" "$d/server.key" >"$d/echo.log" 2>&1 &
+echo_pid=$!
+
+"$proxy" --config "$d/config.toml" >"$d/proxy.log" 2>&1 &
+proxy_pid=$!
+
+for _ in $(seq 1 80); do
+  if curl -fsS --max-time 0.3 "http://127.0.0.1:${metrics_port}/metrics" >/dev/null 2>&1 &&
+    curl -fsS --max-time 0.3 --cacert "$d/ca/ca.crt" --connect-to "localhost:${target_port}:127.0.0.1:${target_port}" \
+      "https://localhost:${target_port}/health" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+
+local_curl=(curl -sS --max-time 5 --cacert "$d/ca/ca.crt" --connect-to "localhost:${target_port}:127.0.0.1:${https_port}")
+
+out=$("${local_curl[@]}" -H "Authorization: Bearer ${dummy}" "https://localhost:${target_port}/api/v1/chat/completions")
+grep -Fq "Bearer ${real}" <<<"$out"
+grep -Fq '"path": "/api/v1/chat/completions"' <<<"$out"
+echo "ok   secret swap through TLS MITM"
+
+stub=$("${local_curl[@]}" --connect-to "oauth2.googleapis.com:443:127.0.0.1:${https_port}" \
+  -X POST --data 'grant_type=refresh_token' "https://oauth2.googleapis.com/token")
+[[ "$stub" == '{"access_token":"iron-proxy-stub-token","expires_in":3600,"token_type":"Bearer"}' ]]
+echo "ok   gcp token endpoint stub is byte-exact"
+
+out=$("${local_curl[@]}" "https://localhost:${target_port}/other")
+grep -Fq '"path": "/other"' <<<"$out"
+sleep 0.1
+grep -Fq '"action":"warn"' "$d/proxy.log"
+echo "ok   unmatched path allowed in warn mode with warn audit"
+
+curl -fsS --max-time 5 "http://127.0.0.1:${metrics_port}/metrics" | grep -Fq 'heme_requests_total'
+echo "ok   metrics endpoint responds"
+
+if grep -Fq "$real" "$d/proxy.log" || grep -Fq "$real" "$d/config.toml"; then
+  echo "FAIL secret leaked into log or config" >&2
+  exit 1
+fi
+echo "ok   proxy log and config do not contain real secret"
+
+set +e
+curl -sS --max-time 5 --cacert "$d/ca/ca.crt" --connect-to "evil.test:443:127.0.0.1:${https_port}" "https://evil.test/" >/dev/null 2>&1
+evil_rc=$?
+set -e
+[[ $evil_rc -ne 0 ]]
+echo "ok   unknown SNI fails handshake"
+
+kill -TERM "$proxy_pid" 2>/dev/null || true
+for _ in $(seq 1 30); do
+  if ! kill -0 "$proxy_pid" 2>/dev/null; then break; fi
+  sleep 0.1
+done
+if kill -0 "$proxy_pid" 2>/dev/null; then
+  echo "FAIL proxy did not exit on SIGTERM" >&2
+  exit 1
+fi
+wait "$proxy_pid" 2>/dev/null || true
+proxy_pid=""
+
+if curl -sS --max-time 2 --cacert "$d/ca/ca.crt" --connect-to "localhost:${target_port}:127.0.0.1:${https_port}" \
+  "https://localhost:${target_port}/api/v1/chat/completions" >/dev/null 2>&1; then
+  echo "FAIL redirected curl succeeded after proxy stopped" >&2
+  exit 1
+fi
+echo "ok   stopped proxy blocks redirected curl"
+echo "summary: ok"
