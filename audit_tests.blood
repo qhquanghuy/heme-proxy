@@ -88,6 +88,7 @@ test "secret values never appear in audit lines" (seed: u64) {
             host: "openrouter.ai",
             method: "GET",
             path: "/api/v1/models",
+            port: 0u16,
             query: "",
             tls: true,
             headers: [Header { name: "Authorization", value: "Bearer ${proxy}" }],

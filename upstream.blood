@@ -1,0 +1,243 @@
+namespace heme_proxy;
+
+pub struct UpstreamResponse {
+    pub status: u16
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+}
+
+pub struct UpstreamError {
+    pub status: u16
+    pub reason: str
+}
+
+/// Whether `ip_text` lies inside `cidr` (IPv4 or IPv6). Malformed inputs return false.
+pub fn cidr_contains(cidr: str, ip_text: str) -> bool {
+    let pair: std.text.Pair = try {
+        std.text.split_once(cidr, "/")?
+    } catch {
+        NotFound {} => return false,
+    }
+    let prefix_v: u64 = try {
+        std.num.parse_u64(pair.after)?
+    } catch {
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false,
+    }
+    let ip: std.sys.IpAddr = try {
+        std.sys.IpAddr.parse(ip_text)?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    let net: std.sys.IpAddr = try {
+        std.sys.IpAddr.parse(pair.before)?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    match ip {
+        .V4(a) => match net {
+            .V4(n) => {
+                if prefix_v > 32u64 { return false }
+                let prefix: u32 = prefix_v.to_u32()
+                let mask: u32 = if prefix == 0u32 { 0u32 } else { 0xffff_ffffu32 << (32u32 - prefix) }
+                (a.bits() & mask) == (n.bits() & mask)
+            }
+            _ => false,
+        },
+        .V6(a) => match net {
+            .V6(n) => {
+                if prefix_v > 128u64 { return false }
+                let ab: [u8; 16] = a.octets()
+                let nb: [u8; 16] = n.octets()
+                for i in 0..16u64 {
+                    let from: u64 = i * 8u64
+                    if prefix_v <= from { break }
+                    let rem: u64 = prefix_v - from
+                    if rem >= 8u64 {
+                        if ab[i] != nb[i] { return false }
+                    } else {
+                        let shift: u8 = (8u64 - rem).to_u8()
+                        let mask: u8 = 0xffu8 << shift
+                        if (ab[i] & mask) != (nb[i] & mask) { return false }
+                    }
+                }
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+/// True when every resolved address is outside all deny CIDRs and the list is non-empty.
+pub fn addrs_allowed(addrs: Vec<str>, deny_cidrs: Vec<str>) -> bool {
+    if addrs.len() == 0u64 { return false }
+    for i in 0..addrs.len() {
+        for j in 0..deny_cidrs.len() {
+            if cidr_contains(deny_cidrs[j], addrs[i]) { return false }
+        }
+    }
+    true
+}
+
+priv fn str_in_ci(xs: Vec<str>, x: str) -> bool {
+    let lower: str = std.text.lower(x)
+    for i in 0..xs.len() {
+        if xs[i] == lower { return true }
+    }
+    false
+}
+
+priv fn is_hop_by_hop(name: str) -> bool {
+    let lower: str = std.text.lower(name)
+    lower == "connection" || lower == "keep-alive" || lower == "proxy-authenticate"
+        || lower == "proxy-authorization" || lower == "proxy-connection" || lower == "te"
+        || lower == "trailer" || lower == "transfer-encoding" || lower == "upgrade"
+}
+
+/// Strips hop-by-hop headers and any headers nominated by `Connection`.
+pub fn strip_hop_by_hop(headers: Vec<Header>) -> Vec<Header> {
+    let tokens: Vec<str> = Vec.new()
+    for i in 0..headers.len() {
+        if std.text.lower(headers[i].name) == "connection" {
+            let parts: Vec<str> = std.text.split(headers[i].value, ",")
+            for j in 0..parts.len() {
+                let tok: str = std.text.lower(parts[j].trim())
+                if tok.len() > 0u64 { tokens.push(tok) }
+            }
+        }
+    }
+    let out: Vec<Header> = Vec.new()
+    for i in 0..headers.len() {
+        let name: str = headers[i].name
+        if is_hop_by_hop(name) || str_in_ci(tokens, name) { continue }
+        out.push(Header {
+            name: headers[i].name.clone(),
+            value: headers[i].value.clone(),
+        })
+    }
+    out
+}
+
+priv fn host_is_ip(host: str) -> bool {
+    try {
+        let _ = std.sys.IpAddr.parse(host)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn resolve_for_check(host: str) -> Vec<str> needs { std.sys.Dns } fails { UpstreamError } {
+    if host_is_ip(host) {
+        let out: Vec<str> = Vec.new()
+        out.push(host.clone())
+        return out
+    }
+    try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. }
+        | std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. }
+        | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } =>
+            fail UpstreamError { status: 502u16, reason: "dns_failed" },
+    }
+}
+
+priv fn method_from_str(method: str) -> Option<http.Method> {
+    match method {
+        "GET" => Option.Some(http.Method.Get),
+        "HEAD" => Option.Some(http.Method.Head),
+        "POST" => Option.Some(http.Method.Post),
+        "PUT" => Option.Some(http.Method.Put),
+        "DELETE" => Option.Some(http.Method.Delete),
+        "PATCH" => Option.Some(http.Method.Patch),
+        "OPTIONS" => Option.Some(http.Method.Options),
+        "CONNECT" => Option.Some(http.Method.Connect),
+        "TRACE" => Option.Some(http.Method.Trace),
+        "QUERY" => Option.Some(http.Method.Query),
+        _ => Option.None,
+    }
+}
+
+/// P1 buffered upstream client: resolves and deny-checks the target, forwards the request, and
+/// returns the decoded response. Hop-by-hop headers are stripped in both directions.
+pub fn forward_request(
+    req: Req,
+    proxy: ProxyConfig,
+) -> UpstreamResponse needs { http.Client, std.sys.Dns } fails { UpstreamError } {
+    if req.body.len() > proxy.max_request_body_bytes {
+        fail UpstreamError { status: 413u16, reason: "body_too_large" }
+    }
+    let addrs: Vec<str> = resolve_for_check(req.host)?
+    if !addrs_allowed(addrs, proxy.upstream_deny_cidrs) {
+        fail UpstreamError { status: 403u16, reason: "upstream_denied" }
+    }
+    let Option.Some(method) = method_from_str(req.method) else {
+        fail UpstreamError { status: 400u16, reason: "bad_method" }
+    }
+    let scheme: str = if req.tls { "https" } else { "http" }
+    let port: u16 = if req.port != 0u16 {
+        req.port
+    } else if req.tls {
+        443u16
+    } else {
+        80u16
+    }
+    let query: str = if req.query.len() > 0u64 { "?${req.query}" } else { "" }
+    let url: str = "$scheme://${req.host}:${port}${req.path}${query}"
+    let stripped: Vec<Header> = strip_hop_by_hop(req.headers)
+    let client_headers: http.ClientHeaders = http.ClientHeaders.new()
+    for i in 0..stripped.len() {
+        let lower: str = std.text.lower(stripped[i].name)
+        if lower == "host" || lower == "content-length" { continue }
+        try {
+            client_headers.append(stripped[i].name, stripped[i].value)?
+        } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken => {
+                fail UpstreamError { status: 400u16, reason: "bad_header" }
+            }
+            http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } => {
+                fail UpstreamError { status: 400u16, reason: "bad_header" }
+            }
+        }
+    }
+    let creq: http.ClientRequest = http.ClientRequest.new(method, url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 10_000u64,
+            headers_ms: proxy.upstream_response_header_timeout_ms,
+            total_ms: 0u64,
+            idle_ms: 0u64,
+        })
+        .with_max_response_bytes(proxy.max_request_body_bytes)
+    creq.headers = client_headers
+    if req.body.len() > 0u64 {
+        creq.body = http.ClientBody.Bytes { data: req.body.clone() }
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.execute(creq)?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => {
+            fail UpstreamError { status: 502u16, reason: "upstream_error" }
+        }
+    }
+    let raw_headers: Vec<Header> = Vec.new()
+    let entries: [http.ClientHeader] = resp.headers.entries()
+    for i in 0..entries.len() {
+        let value: str = try {
+            std.bytes.to_str(entries[i].value.view_of())?
+        } catch {
+            std.Malformed { .. } => continue,
+        }
+        raw_headers.push(Header { name: entries[i].name.clone(), value })
+    }
+    let kept: Vec<Header> = strip_hop_by_hop(raw_headers)
+    let out_headers: Vec<Header> = Vec.new()
+    for i in 0..kept.len() {
+        if std.text.lower(kept[i].name) == "content-length" { continue }
+        out_headers.push(Header {
+            name: kept[i].name.clone(),
+            value: kept[i].value.clone(),
+        })
+    }
+    UpstreamResponse { status: resp.status, headers: out_headers, body: resp.body.clone() }
+}

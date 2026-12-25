@@ -10,6 +10,7 @@ pub struct Req {
     pub host: str
     pub method: str
     pub path: str
+    pub port: u16
     pub query: str
     pub tls: bool
     pub headers: Vec<Header>
@@ -21,6 +22,7 @@ pub fn Req.simple(host: str, method: str, path: str, tls: bool) -> Req {
         host: host.clone(),
         method: method.clone(),
         path: path.clone(),
+        port: 0u16,
         query: "",
         tls,
         headers: Vec.new(),

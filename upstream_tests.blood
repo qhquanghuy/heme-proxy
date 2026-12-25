@@ -1,0 +1,275 @@
+namespace heme_proxy;
+
+priv fn up_h(name: str, value: str) -> Header {
+    Header { name: name.clone(), value: value.clone() }
+}
+
+priv fn up_proxy(deny: Vec<str>, max_body: u64) -> ProxyConfig {
+    ProxyConfig {
+        http_listen: "127.0.0.1:20008",
+        https_listen: "127.0.0.1:20009",
+        max_request_body_bytes: max_body,
+        upstream_response_header_timeout_ms: 5_000u64,
+        upstream_deny_cidrs: deny.clone(),
+    }
+}
+
+priv fn up_find_head_end(rx: [u8]) -> Option<u64> {
+    if rx.len < 4u64 { return Option.None }
+    let last: u64 = rx.len - 3u64
+    for i in 0..last {
+        if rx[i] == 13u8 && rx[i + 1u64] == 10u8 && rx[i + 2u64] == 13u8 && rx[i + 3u64] == 10u8 {
+            return Option.Some(i + 4u64)
+        }
+    }
+    Option.None
+}
+
+priv fn up_content_length(head: str) -> u64 {
+    for line in head.lines() {
+        if std.text.starts_with(std.text.lower(line), "content-length:") {
+            let rest: str = line[15u64..line.len()].trim().clone()
+            return std.num.parse_u64(rest) ?? 0u64
+        }
+    }
+    0u64
+}
+
+priv fn up_echo_once(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = std.sys.Net.recv_upto(conn, mut buf, 65_536u64)?
+        if got == 0u64 { break }
+        match up_find_head_end(buf.view_of()) {
+            Option.Some(end) => {
+                let head: str = std.text.from_utf8_slice(buf.view_of()[0..end]) ?? ""
+                let need: u64 = end + up_content_length(head)
+                if buf.len() >= need { break }
+            }
+            Option.None => {}
+        }
+    }
+    let raw: [u8] = buf.view_of()
+    let body: str = std.bytes.to_str(raw) ?? ""
+    let response: str = "HTTP/1.1 201 Created\r\nX-Echo: yes\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let tx: Vec<u8> = std.bytes.of_str(response)
+    std.sys.Net.send(conn, tx.view_of())?
+}
+
+test "upstream cidr matching covers ipv4 and ipv6 boundaries" {
+    assert cidr_contains("10.0.0.0/8", "10.0.0.1")
+    assert cidr_contains("10.0.0.0/8", "10.255.255.255")
+    assert !cidr_contains("10.0.0.0/8", "11.0.0.1")
+    assert cidr_contains("172.16.0.0/12", "172.31.255.255")
+    assert !cidr_contains("172.16.0.0/12", "172.32.0.1")
+    assert cidr_contains("192.168.0.0/16", "192.168.1.42")
+    assert cidr_contains("127.0.0.0/8", "127.0.0.1")
+    assert cidr_contains("0.0.0.0/0", "203.0.113.9")
+    assert !cidr_contains("0.0.0.0/33", "203.0.113.9")
+    assert cidr_contains("::1/128", "::1")
+    assert !cidr_contains("::1/128", "::2")
+    assert cidr_contains("fc00::/7", "fc00::1")
+    assert cidr_contains("fc00::/7", "fdff::1")
+    assert !cidr_contains("fc00::/7", "fe00::1")
+    assert cidr_contains("fe80::/10", "fe80::1")
+    assert !cidr_contains("fe80::/10", "fec0::1")
+    assert cidr_contains("::/0", "2001:db8::1")
+    assert !cidr_contains("10.0.0.0/8", "::1")
+    assert !cidr_contains("not-a-cidr", "10.0.0.1")
+    assert !cidr_contains("10.0.0.0/8", "not-an-ip")
+}
+
+test "upstream cidr laws over random ipv4 addresses" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let a: u64 = rng.below(256u64)
+    let b: u64 = rng.below(256u64)
+    let c: u64 = rng.below(256u64)
+    let d: u64 = rng.below(256u64)
+    let ip: str = "${a}.${b}.${c}.${d}"
+    assert cidr_contains("0.0.0.0/0", ip)
+    assert cidr_contains("$a.0.0.0/8", ip)
+    let other: u64 = (a + 1u64) % 256u64
+    if other != a {
+        assert !cidr_contains("${other}.0.0.0/8", ip)
+    }
+    let p2: u64 = rng.below(32u64)
+    assert cidr_contains("$a.$b.$c.$d/${p2}", ip)
+    assert !cidr_contains("$a.$b.$c.$d/32", "${a}.${b}.${c}.${(d + 1u64) % 256u64}")
+}
+
+test "upstream addrs_allowed rejects any denied address" {
+    let deny: Vec<str> = ["10.0.0.0/8", "127.0.0.0/8"]
+    assert addrs_allowed(["203.0.113.9", "198.51.100.7"], deny)
+    assert !addrs_allowed(["203.0.113.9", "10.1.2.3"], deny)
+    assert !addrs_allowed(["127.0.0.1"], deny)
+    let empty: Vec<str> = []
+    assert !addrs_allowed(empty, deny)
+    let none: Vec<str> = []
+    assert addrs_allowed(["203.0.113.9"], none)
+}
+
+test "strip_hop_by_hop removes standard and connection-nominated headers" {
+    let headers: Vec<Header> = [
+        up_h("Connection", "keep-alive, X-Custom-Hop"),
+        up_h("Keep-Alive", "timeout=5"),
+        up_h("Proxy-Authorization", "Basic secret"),
+        up_h("Transfer-Encoding", "chunked"),
+        up_h("X-Custom-Hop", "drop"),
+        up_h("X-Keep", "yes"),
+        up_h("Authorization", "Bearer tok"),
+    ]
+    let kept: Vec<Header> = strip_hop_by_hop(headers)
+    assert kept.len() == 2u64
+    assert kept[0].name == "X-Keep"
+    assert kept[1].name == "Authorization"
+}
+
+test "upstream forward_request forwards method path query headers and body" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let ready: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer ready.close_drain(|move _: u16| {})
+        scope {
+            let server_task = fork {
+                let ok: bool = try {
+                    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+                    defer std.sys.Net.close_quiet(move listener)
+                    let p: u16 = std.sys.Net.local_port(listener)?
+                    let sent: bool = match ready.try_send(p) {
+                        .Ok(_) => true,
+                        .Err(e) => match move e {
+                            .Full { item: _ } | .Closed { item: _ } => false,
+                        },
+                    }
+                    if sent {
+                        try {
+                            up_echo_once(listener)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                    } else {
+                        false
+                    }
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                ok
+            }
+            defer {
+                match std.tasks.Task.join<bool, std.tasks.NoError>(move server_task) {
+                    .Ok(_) => {}
+                    .Err { .. } => {}
+                }
+            }
+            let port: u16 = ready.recv() ?? 0u16
+            let deny: Vec<str> = ["10.0.0.0/8"]
+            let proxy: ProxyConfig = up_proxy(deny, 1024u64)
+            let headers: Vec<Header> = [
+                up_h("Authorization", "Bearer tok"),
+                up_h("Connection", "close"),
+                up_h("X-Keep", "yes"),
+                up_h("Host", "ignored.test"),
+            ]
+            let req: Req = Req {
+                host: "127.0.0.1",
+                method: "POST",
+                path: "/echo",
+                port,
+                query: "x=1",
+                tls: false,
+                headers,
+                body: std.bytes.of_str("hello"),
+            }
+            let resp: UpstreamResponse = forward_request(req, proxy)?
+            assert resp.status == 201u16
+            let seen_echo: bool = false
+            let seen_len: bool = false
+            for i in 0..resp.headers.len() {
+                if std.text.lower(resp.headers[i].name) == "x-echo" && resp.headers[i].value == "yes" {
+                    seen_echo = true
+                }
+                if std.text.lower(resp.headers[i].name) == "content-length" {
+                    seen_len = true
+                }
+            }
+            assert seen_echo
+            assert !seen_len
+            let body: str = std.bytes.to_str(resp.body.view_of())?
+            assert std.text.contains(body, "POST /echo?x=1 HTTP/1.1")
+            assert std.text.contains(body, "Authorization: Bearer tok")
+            assert std.text.contains(body, "X-Keep: yes")
+            assert std.text.contains(body, "hello")
+            assert !std.text.contains(body, "ignored.test")
+        }
+    }
+}
+
+test "upstream forward_request denies configured cidrs and oversized bodies" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let deny: Vec<str> = ["127.0.0.0/8"]
+        let proxy: ProxyConfig = up_proxy(deny, 1024u64)
+        let req: Req = Req {
+            host: "127.0.0.1",
+            method: "GET",
+            path: "/",
+            port: 1u16,
+            query: "",
+            tls: false,
+            headers: Vec.new(),
+            body: Vec.new(),
+        }
+        let denied: bool = try {
+            let _ = forward_request(req, proxy)?
+            false
+        } catch {
+            UpstreamError { status, reason } => status == 403u16 && reason == "upstream_denied",
+        }
+        assert denied
+
+        let none: Vec<str> = []
+        let proxy_small: ProxyConfig = up_proxy(none, 4u64)
+        let req_big: Req = Req {
+            host: "127.0.0.1",
+            method: "POST",
+            path: "/",
+            port: 1u16,
+            query: "",
+            tls: false,
+            headers: Vec.new(),
+            body: std.bytes.of_str("12345"),
+        }
+        let too_big: bool = try {
+            let _ = forward_request(req_big, proxy_small)?
+            false
+        } catch {
+            UpstreamError { status, reason } => status == 413u16 && reason == "body_too_large",
+        }
+        assert too_big
+    }
+}
+
+test "upstream forward_request maps client failures to 502" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let none: Vec<str> = []
+        let proxy: ProxyConfig = up_proxy(none, 1024u64)
+        let req: Req = Req {
+            host: "127.0.0.1",
+            method: "GET",
+            path: "/",
+            port: 1u16,
+            query: "",
+            tls: false,
+            headers: Vec.new(),
+            body: Vec.new(),
+        }
+        let failed: bool = try {
+            let _ = forward_request(req, proxy)?
+            false
+        } catch {
+            UpstreamError { status, reason } => status == 502u16 && reason == "upstream_error",
+        }
+        assert failed
+    }
+}
