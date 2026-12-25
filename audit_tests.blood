@@ -1,0 +1,138 @@
+namespace heme_proxy;
+
+priv fn a_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for x in xs { out.push(x.clone()) }
+    out
+}
+
+priv fn a_rule(host: str, require_tls: bool) -> Rule {
+    Rule {
+        host: host.clone(),
+        methods: a_str_vec([]),
+        paths: a_str_vec([]),
+        require_tls,
+    }
+}
+
+test "format_entry emits valid JSON and round-trips typed fields" {
+    let trace: AuditTrace = AuditTrace.empty()
+    let anns: Vec<Annotation> = [Annotation { key: "rule", value: "0" }]
+    trace.record("allowlist", "continue", move anns)
+    let line: str = format_entry("openrouter.ai", "POST", "/api/v1/models", trace, 200u16, 42u64, "")
+    let parsed: AuditEntry = std.json.decode<AuditEntry>(line)?
+    assert parsed.host == "openrouter.ai"
+    assert parsed.method == "POST"
+    assert parsed.path == "/api/v1/models"
+    assert parsed.action == "allow"
+    assert parsed.status_code == 200u16
+    assert parsed.duration_ms == 42u64
+    assert parsed.request_transforms.len() == 1u64
+    assert parsed.request_transforms[0].name == "allowlist"
+    assert parsed.request_transforms[0].action == "continue"
+    assert parsed.request_transforms[0].annotations.lookup("rule") == Option.Some { value: "0" }
+    assert parsed.rejected_by == ""
+    assert !std.text.contains(line, "rejected_by")
+}
+
+test "format_entry derives reject and warn actions" {
+    let trace: AuditTrace = AuditTrace.empty()
+    let anns: Vec<Annotation> = [Annotation { key: "reason", value: "no_match" }]
+    trace.record("allowlist", "warn", move anns)
+    let warn_line: str = format_entry("example.com", "GET", "/", trace, 200u16, 1u64, "")
+    assert std.json.decode<AuditEntry>(warn_line)?.action == "warn"
+
+    let trace2: AuditTrace = AuditTrace.empty()
+    let anns2: Vec<Annotation> = [Annotation { key: "reason", value: "no_match" }]
+    trace2.record("allowlist", "reject", move anns2)
+    let reject_line: str = format_entry("example.com", "GET", "/", trace2, 403u16, 2u64, "allowlist")
+    let parsed: AuditEntry = std.json.decode<AuditEntry>(reject_line)?
+    assert parsed.action == "reject"
+    assert parsed.rejected_by == "allowlist"
+    assert std.text.contains(reject_line, "\"rejected_by\":\"allowlist\"")
+}
+
+test "enumeration and annotations are valid JSON with object maps" {
+    let trace: AuditTrace = AuditTrace.empty()
+    let anns: Vec<Annotation> = [
+        Annotation { key: "a", value: "1" },
+        Annotation { key: "b", value: "two" },
+    ]
+    trace.record("gcp_auth", "stub", move anns)
+    let line: str = format_entry("oauth2.googleapis.com", "POST", "/token", trace, 200u16, 0u64, "")
+    assert std.text.contains(line, "\"annotations\":{\"a\":\"1\",\"b\":\"two\"}")
+    let _ = std.json.decode<std.json.Value>(line)?
+}
+
+test "secret values never appear in audit lines" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let allowlist: AllowlistConfig = AllowlistConfig {
+        warn: false,
+        rules: [a_rule("openrouter.ai", false)],
+    }
+    for _ in 0..12 {
+        let secret: str = "real-secret-${rng.below(1_000_000_000u64)}"
+        let proxy: str = "dummy-${rng.below(1_000_000_000u64)}"
+        let rules: Vec<Rule> = [a_rule("openrouter.ai", false)]
+        let swaps: Vec<SecretSwap> = [
+            SecretSwap {
+                name: "openrouter",
+                proxy_value: proxy.clone(),
+                real_value: secret.clone(),
+                match_headers: a_str_vec(["Authorization"]),
+                require: true,
+                rules,
+            },
+        ]
+        let req: Req = Req {
+            host: "openrouter.ai",
+            method: "GET",
+            path: "/api/v1/models",
+            query: "",
+            tls: true,
+            headers: [Header { name: "Authorization", value: "Bearer ${proxy}" }],
+            body: Vec.new(),
+        }
+        let trace: AuditTrace = AuditTrace.empty()
+        let gcp: Vec<GcpAuthConfig> = Vec.new()
+        let unavailable: Vec<str> = Vec.new()
+        let (_, outcome): (Req, Outcome) = run_request(
+            allowlist,
+            gcp,
+            Option.None,
+            swaps,
+            unavailable,
+            move req,
+            mut trace,
+        )
+        assert outcome is Outcome.Continue
+        let line: str = format_entry("openrouter.ai", "GET", "/api/v1/models", trace, 200u16, 5u64, "")
+        let _ = std.json.decode<AuditEntry>(line)?
+        let has_secret: bool = try {
+            let _ = std.text.find(line, secret)?
+            true
+        } catch {
+            NotFound { .. } => false,
+        }
+        let has_proxy: bool = try {
+            let _ = std.text.find(line, proxy)?
+            true
+        } catch {
+            NotFound { .. } => false,
+        }
+        assert !has_secret
+        assert !has_proxy
+    }
+}
+
+test "write_entry appends one newline-terminated JSON line to stdout" {
+    provide { std.sys.Stdio.Capture } {
+        let trace: AuditTrace = AuditTrace.empty()
+        assert write_entry("example.com", "GET", "/x", trace, 200u16, 3u64, "")
+        let out: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        let text: str = std.bytes.to_str(out.view_of())?
+        assert std.text.ends_with(text, "\n")
+        assert text.len() > 1u64
+        let _ = std.json.decode<AuditEntry>(text.trim())?
+    }
+}

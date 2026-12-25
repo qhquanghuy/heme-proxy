@@ -1,0 +1,88 @@
+namespace heme_proxy;
+
+@derive(std.Json)
+pub struct AuditTransform {
+    pub name: str
+    pub action: str
+    pub annotations: std.Map<str, str>,
+}
+
+@derive(std.Json)
+pub struct AuditEntry {
+    pub host: str
+    pub method: str
+    pub path: str
+    pub action: str,
+    pub status_code: u16,
+    pub duration_ms: u64,
+    pub request_transforms: Vec<AuditTransform>,
+    @std.Json(omit_empty: true) pub rejected_by: str = "",
+}
+
+/// Pure JSON-line formatter. Only metadata, transform names/annotations and status are included;
+/// headers, bodies, and secret values never enter the trace.
+pub fn format_entry(
+    host: str,
+    method: str,
+    path: str,
+    trace: AuditTrace,
+    status_code: u16,
+    duration_ms: u64,
+    rejected_by: str,
+) -> str {
+    let records: Vec<AuditTransform> = Vec.new()
+    let warned: bool = false
+    for i in 0..trace.records.len() {
+        let rec: TransformRecord = trace.records[i]
+        let ann: std.Map<str, str> = std.Map.new<str, str>()
+        for j in 0..rec.annotations.len() {
+            ann.insert(rec.annotations[j].key.clone(), rec.annotations[j].value.clone())
+        }
+        if rec.action == "warn" {
+            warned = true
+        }
+        records.push(AuditTransform {
+            name: rec.name.clone(),
+            action: rec.action.clone(),
+            annotations: ann,
+        })
+    }
+    let action: str = if rejected_by.len() > 0u64 {
+        "reject"
+    } else if warned {
+        "warn"
+    } else {
+        "allow"
+    }
+    let entry: AuditEntry = AuditEntry {
+        host: host.clone(),
+        method: method.clone(),
+        path: path.clone(),
+        action,
+        status_code,
+        duration_ms,
+        request_transforms: records,
+        rejected_by: rejected_by.clone(),
+    }
+    std.json.encode<AuditEntry>(entry)
+}
+
+/// Edge writer: appends one JSON line to stdout; returns false if stdout failed.
+pub fn write_entry(
+    host: str,
+    method: str,
+    path: str,
+    trace: AuditTrace,
+    status_code: u16,
+    duration_ms: u64,
+    rejected_by: str,
+) -> bool needs { std.sys.Stdio } {
+    let line: str = format_entry(host, method, path, trace, status_code, duration_ms, rejected_by)
+    let bytes: Vec<u8> = std.bytes.of_str("$line\n")
+    try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
