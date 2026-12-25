@@ -1,0 +1,488 @@
+namespace heme_proxy;
+
+const SIGV4_ALGORITHM: str = "AWS4-HMAC-SHA256"
+const HEX_DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+@derive(std.Eq)
+pub struct SigV4Auth {
+    pub access_key: str
+    pub date: str
+    pub reg: str
+    pub service: str
+    pub signed_headers: Vec<str>
+}
+
+@derive(std.Eq)
+pub struct SigV4SigningScope {
+    pub date: str,
+    pub reg: str,
+    pub service: str,
+}
+
+pub struct CanonicalParts {
+    pub method: str,
+    pub uri: str,
+    pub query: str,
+    pub headers_block: str,
+    pub signed_joined: str,
+    pub payload_hash: str,
+}
+
+@derive(std.Eq, Copy)
+pub enum ResignError {
+    InvalidAuthorization,
+    InvalidScope,
+    InvalidAmzDate,
+    MissingSignedHeader,
+    BodyTooLarge,
+    UnsupportedPayload,
+}
+
+pub struct ResignedRequest {
+    pub headers: Vec<Header>
+    pub canonical_request: str
+    pub string_to_sign: str
+    pub authorization: str
+    pub signed_headers: Vec<str>
+}
+
+/// AWS reg/scope component: lowercase letters, digits and hyphens, bounded length.
+pub fn valid_region(reg: str) -> bool {
+    let bytes: [u8] = reg
+    if bytes.len == 0u64 || bytes.len > 64u64 { return false }
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        let alpha: bool = b >= 97u8 && b <= 122u8
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if !alpha && !digit && b != 45u8 { return false }
+    }
+    true
+}
+
+pub fn valid_service(service: str) -> bool {
+    valid_region(service)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_unreserved(b: u8) -> bool {
+    if b >= 65u8 && b <= 90u8 { return true }
+    if b >= 97u8 && b <= 122u8 { return true }
+    if is_digit(b) { return true }
+    b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+}
+
+priv fn valid_date8(s: str) -> bool {
+    if s.len() != 8u64 { return false }
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        if !is_digit(bytes[i]) { return false }
+    }
+    true
+}
+
+/// `YYYYMMDDTHHMMSSZ` basic ISO8601 UTC form used by SigV4.
+pub fn valid_amz_date(s: str) -> bool {
+    if s.len() != 16u64 { return false }
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        if i == 8u64 {
+            if bytes[i] != 84u8 { return false }
+        } else if i == 15u64 {
+            if bytes[i] != 90u8 { return false }
+        } else if !is_digit(bytes[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn format_amz_date(wall: std.time.Timestamp) -> str {
+    let dt: std.time.DateTime = std.time.utc(wall)
+    std.time.format_civil(dt, "%Y%m%dT%H%M%SZ")
+}
+
+/// Parses `Authorization: AWS4-HMAC-SHA256 Credential=..., SignedHeaders=..., Signature=...`.
+pub fn parse_sigv4_authorization(value: str) -> Option<SigV4Auth> {
+    let trimmed: str = value.trim()
+    if !std.text.starts_with(trimmed, SIGV4_ALGORITHM) { return Option.None }
+    let after_alg: str = trimmed[SIGV4_ALGORITHM.len()..trimmed.len()].clone()
+    if after_alg.len() == 0u64 { return Option.None }
+    let first: u8 = after_alg.byte(0)
+    if first != 32u8 && first != 9u8 { return Option.None }
+    let rest: str = after_alg.trim()
+    let credential: str = ""
+    let signed_raw: str = ""
+    let signature: str = ""
+    let parts: Vec<str> = std.text.split(rest, ",")
+    for i in 0..parts.len() {
+        let part: str = parts[i].trim()
+        let pair: std.text.Pair = try {
+            std.text.split_once(part, "=")?
+        } catch {
+            NotFound {} => return Option.None,
+        }
+        let key: str = pair.before.trim()
+        let val: str = pair.after.trim()
+        if key == "Credential" {
+            credential = val.clone()
+        } else if key == "SignedHeaders" {
+            signed_raw = val.clone()
+        } else if key == "Signature" {
+            signature = val.clone()
+        }
+    }
+    if credential.len() == 0u64 || signed_raw.len() == 0u64 || signature.len() != 64u64 {
+        return Option.None
+    }
+    let sig_bytes: [u8] = signature
+    for i in 0..sig_bytes.len {
+        if !is_hex_digit(sig_bytes[i]) { return Option.None }
+    }
+    let scope: Vec<str> = std.text.split(credential, "/")
+    if scope.len() != 5u64 { return Option.None }
+    let access_key: str = scope[0].clone()
+    let date: str = scope[1].clone()
+    let reg: str = scope[2].clone()
+    let service: str = scope[3].clone()
+    if access_key.len() == 0u64 || !valid_date8(date) || !valid_region(reg) || !valid_service(service) {
+        return Option.None
+    }
+    if scope[4] != "aws4_request" { return Option.None }
+    let raw_headers: Vec<str> = std.text.split(signed_raw, ";")
+    if raw_headers.len() == 0u64 { return Option.None }
+    let signed: Vec<str> = Vec.new()
+    for i in 0..raw_headers.len() {
+        let name: str = std.text.lower(raw_headers[i].trim())
+        if !valid_header_name(name) { return Option.None }
+        push_unique(mut signed, name)
+    }
+    Option.Some(SigV4Auth {
+        access_key,
+        date,
+        reg,
+        service,
+        signed_headers: signed,
+    })
+}
+
+priv fn valid_header_name(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len == 0u64 { return false }
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        let alpha: bool = b >= 97u8 && b <= 122u8
+        if !alpha && !is_digit(b) && b != 45u8 { return false }
+    }
+    true
+}
+
+priv fn push_unique(mut xs: Vec<str>, value: str) {
+    for i in 0..xs.len() {
+        if xs[i] == value { return }
+    }
+    xs.push(value.clone())
+}
+
+/// Percent-encodes per RFC3986, leaving unreserved bytes and existing `%XX` escapes intact.
+pub fn encode_rfc3986_preserving_escapes(s: str) -> str {
+    let bytes: [u8] = s
+    let out: str = ""
+    let i: u64 = 0u64
+    loop {
+        if i >= bytes.len { break }
+        let b: u8 = bytes[i]
+        if b == 37u8 && i + 2u64 < bytes.len && is_hex_digit(bytes[i + 1u64]) && is_hex_digit(bytes[i + 2u64]) {
+            out.push(s[i..i + 3u64])
+            i = i + 3u64
+        } else if is_unreserved(b) {
+            out.push(s[i..i + 1u64])
+            i = i + 1u64
+        } else {
+            out.push("%")
+            out.push(HEX_DIGITS[(b >> 4u8).to_u64()])
+            out.push(HEX_DIGITS[(b & 15u8).to_u64()])
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn normalize_segments(raw: str) -> (Vec<str>, bool) {
+    let parts: Vec<str> = std.text.split(raw, "/")
+    let stack: Vec<str> = Vec.new()
+    for i in 0..parts.len() {
+        let seg: str = parts[i]
+        if seg.len() == 0u64 || seg == "." { continue }
+        if seg == ".." {
+            if stack.len() > 0u64 { stack.truncate(stack.len() - 1u64) }
+        } else {
+            stack.push(seg.clone())
+        }
+    }
+    let trailing: bool = raw.len() > 0u64 && raw.byte(raw.len() - 1u64) == 47u8
+    (stack, trailing)
+}
+
+/// SigV4 canonical URI: encode path segments; normalize dot/empty segments except for S3.
+pub fn canonical_uri(path: str, service: str) -> str {
+    let raw: str = if path.len() == 0u64 { "/" } else { path.clone() }
+    if service == "s3" {
+        let parts: Vec<str> = std.text.split(raw, "/")
+        let out: str = ""
+        for i in 0..parts.len() {
+            if i > 0u64 { out.push("/") }
+            out.push(encode_rfc3986_preserving_escapes(parts[i]))
+        }
+        return out
+    }
+    let (stack, trailing): (Vec<str>, bool) = normalize_segments(raw)
+    if stack.len() == 0u64 { return "/" }
+    let out: str = ""
+    for i in 0..stack.len() {
+        out.push("/")
+        out.push(encode_rfc3986_preserving_escapes(stack[i]))
+    }
+    if trailing { out.push("/") }
+    out
+}
+
+@derive(std.Eq)
+struct QueryPair {
+    key: str
+    value: str
+}
+
+/// SigV4 canonical query string: encode key/value, then sort by encoded key then value.
+pub fn canonical_query(query: str) -> str {
+    if query.len() == 0u64 { return "" }
+    let parts: Vec<str> = std.text.split(query, "&")
+    let pairs: Vec<QueryPair> = Vec.new()
+    for i in 0..parts.len() {
+        let part: str = parts[i]
+        if part.len() == 0u64 { continue }
+        let (raw_key, raw_value): (str, str) = try {
+            let p: std.text.Pair = std.text.split_once(part, "=")?
+            (p.before.clone(), p.after.clone())
+        } catch {
+            NotFound {} => (part.clone(), ""),
+        }
+        pairs.push(QueryPair {
+            key: encode_rfc3986_preserving_escapes(raw_key),
+            value: encode_rfc3986_preserving_escapes(raw_value),
+        })
+    }
+    pairs.sort_by(|a: QueryPair, b: QueryPair| -> std.Ordering {
+        let by_key: std.Ordering = std.text.cmp(a.key, b.key)
+        if by_key is std.Ordering.Equal { std.text.cmp(a.value, b.value) } else { by_key }
+    })
+    let out: str = ""
+    for i in 0..pairs.len() {
+        if i > 0u64 { out.push("&") }
+        out.push(pairs[i].key)
+        out.push("=")
+        out.push(pairs[i].value)
+    }
+    out
+}
+
+/// Trims outer whitespace and collapses internal space/tab runs to one space.
+pub fn canonical_header_value(value: str) -> str {
+    let bytes: [u8] = value
+    let buf: Vec<u8> = Vec.new()
+    let started: bool = false
+    let pending_space: bool = false
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            if started { pending_space = true }
+        } else {
+            if pending_space {
+                buf.push(32u8)
+                pending_space = false
+            }
+            buf.push(b)
+            started = true
+        }
+    }
+    std.bytes.to_str(buf.view_of()) ?? ""
+}
+
+/// Canonical header block for the signed names, or None when a signed header is missing.
+pub fn canonical_headers(headers: Vec<Header>, signed: Vec<str>) -> Option<str> {
+    let out: str = ""
+    for s in 0..signed.len() {
+        let want: str = signed[s]
+        let values: Vec<str> = Vec.new()
+        for h in 0..headers.len() {
+            if std.text.lower(headers[h].name) == want {
+                values.push(canonical_header_value(headers[h].value))
+            }
+        }
+        if values.len() == 0u64 { return Option.None }
+        out.push(want)
+        out.push(":")
+        for v in 0..values.len() {
+            if v > 0u64 { out.push(",") }
+            out.push(values[v])
+        }
+        out.push("\n")
+    }
+    Option.Some(out)
+}
+
+pub fn canonical_request_text(parts: CanonicalParts) -> str {
+    "${parts.method}\n${parts.uri}\n${parts.query}\n${parts.headers_block}\n${parts.signed_joined}\n${parts.payload_hash}"
+}
+
+pub fn derive_signing_key(secret: str, scope: SigV4SigningScope) -> [u8; 32] {
+    let prefix: str = "AWS4${secret}"
+    let date_bytes: [u8] = scope.date
+    let reg_bytes: [u8] = scope.reg
+    let service_bytes: [u8] = scope.service
+    let aws4: [u8] = "aws4_request"
+    let k_date: [u8; 32] = std.crypto.hmac_sha256(prefix, date_bytes)
+    let k_region: [u8; 32] = std.crypto.hmac_sha256(k_date, reg_bytes)
+    let k_service: [u8; 32] = std.crypto.hmac_sha256(k_region, service_bytes)
+    let k_signing: [u8; 32] = std.crypto.hmac_sha256(k_service, aws4)
+    std.text.zeroize(mut prefix)
+    k_signing
+}
+
+pub fn string_to_sign_text(amz_date: str, scope: SigV4SigningScope, canonical_request: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(canonical_request)
+    let hash_hex: str = std.enc.hex_str(digest)
+    let scope_text: str = "${scope.date}/${scope.reg}/${scope.service}/aws4_request"
+    "${SIGV4_ALGORITHM}\n${amz_date}\n${scope_text}\n${hash_hex}"
+}
+
+pub fn compute_signature(secret: str, scope: SigV4SigningScope, sts: str) -> str {
+    let key: [u8; 32] = derive_signing_key(secret, scope)
+    let sts_bytes: [u8] = sts
+    let sig: [u8; 32] = std.crypto.hmac_sha256(key, sts_bytes)
+    std.enc.hex_str(sig)
+}
+
+priv fn header_value_ci(headers: Vec<Header>, name: str) -> Option<str> {
+    let lower: str = std.text.lower(name)
+    for i in 0..headers.len() {
+        if std.text.lower(headers[i].name) == lower {
+            return Option.Some(headers[i].value.clone())
+        }
+    }
+    Option.None
+}
+
+/// Re-signs a SigV4 request with real credentials. Always replaces Authorization; the client's
+/// signed-header list is preserved and host, x-amz-date and (when present) x-amz-security-token are
+/// guaranteed to be signed. Never signs a body over `max_body` unless UNSIGNED-PAYLOAD was requested.
+pub fn resign_request(
+    method: str,
+    path: str,
+    query: str,
+    headers: Vec<Header>,
+    body: Vec<u8>,
+    access_key: str,
+    secret_key: str,
+    session_token: str,
+    now: std.time.Timestamp,
+    max_body: u64,
+) -> Result<ResignedRequest, ResignError> {
+    let Option.Some(raw_auth) = header_value_ci(headers, "Authorization") else {
+        return Result.Err(ResignError.InvalidAuthorization)
+    }
+    let Option.Some(parsed) = parse_sigv4_authorization(raw_auth) else {
+        return Result.Err(ResignError.InvalidAuthorization)
+    }
+    let amz_date: str = match header_value_ci(headers, "x-amz-date") {
+        Option.Some(raw) => {
+            let trimmed_raw: str = raw.trim().clone()
+            if !valid_amz_date(trimmed_raw) { return Result.Err(ResignError.InvalidAmzDate) }
+            trimmed_raw
+        }
+        Option.None => format_amz_date(now),
+    }
+    let date: str = amz_date[0u64..8u64].clone()
+    let payload_hash: str = match header_value_ci(headers, "x-amz-content-sha256") {
+        Option.Some(raw) => {
+            let value: str = raw.trim().clone()
+            if std.text.starts_with(value, "STREAMING-") {
+                return Result.Err(ResignError.UnsupportedPayload)
+            }
+            value
+        }
+        Option.None => {
+            let digest: [u8; 32] = std.crypto.sha256(body.view_of())
+            std.enc.hex_str(digest)
+        }
+    }
+    if payload_hash != "UNSIGNED-PAYLOAD" && body.len() > max_body {
+        return Result.Err(ResignError.BodyTooLarge)
+    }
+    let out: Vec<Header> = Vec.new()
+    let has_host: bool = false
+    for i in 0..headers.len() {
+        let lower: str = std.text.lower(headers[i].name)
+        if lower == "authorization" || lower == "x-amz-date" { continue }
+        if lower == "x-amz-security-token" && session_token.len() > 0u64 { continue }
+        if lower == "x-amz-content-sha256" {
+            // Keep the header normalized to the value included in the canonical request.
+            out.push(Header { name: headers[i].name.clone(), value: headers[i].value.clone() })
+            continue
+        }
+        if lower == "host" { has_host = true }
+        out.push(Header { name: headers[i].name.clone(), value: headers[i].value.clone() })
+    }
+    if !has_host { return Result.Err(ResignError.MissingSignedHeader) }
+    out.push(Header { name: "X-Amz-Date", value: amz_date.clone() })
+    if session_token.len() > 0u64 {
+        out.push(Header { name: "X-Amz-Security-Token", value: session_token.clone() })
+    }
+    let signed: Vec<str> = Vec.new()
+    for i in 0..parsed.signed_headers.len() {
+        push_unique(mut signed, parsed.signed_headers[i].clone())
+    }
+    push_unique(mut signed, "host")
+    push_unique(mut signed, "x-amz-date")
+    if session_token.len() > 0u64 {
+        push_unique(mut signed, "x-amz-security-token")
+    }
+    signed.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    let Option.Some(headers_block) = canonical_headers(out, signed) else {
+        return Result.Err(ResignError.MissingSignedHeader)
+    }
+    let signed_joined: str = std.text.join(signed, ";")
+    let uri: str = canonical_uri(path, parsed.service)
+    let canon_query: str = canonical_query(query)
+    let creq: str = canonical_request_text(CanonicalParts {
+        method: method.clone(),
+        uri,
+        query: canon_query,
+        headers_block,
+        signed_joined: signed_joined.clone(),
+        payload_hash,
+    })
+    let signing_scope: SigV4SigningScope = SigV4SigningScope {
+        date,
+        reg: parsed.reg.clone(),
+        service: parsed.service.clone(),
+    }
+    let sts: str = string_to_sign_text(amz_date, signing_scope, creq)
+    let signature: str = compute_signature(secret_key, signing_scope, sts)
+    let scope: str = "${signing_scope.date}/${signing_scope.reg}/${signing_scope.service}/aws4_request"
+    let auth: str = "${SIGV4_ALGORITHM} Credential=${access_key}/${scope}, SignedHeaders=${signed_joined}, Signature=${signature}"
+    out.push(Header { name: "Authorization", value: auth.clone() })
+    Result.Ok(ResignedRequest {
+        headers: out,
+        canonical_request: creq,
+        string_to_sign: sts,
+        authorization: auth,
+        signed_headers: signed,
+    })
+}

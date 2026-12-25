@@ -108,3 +108,61 @@
   becomes `warn` while continuing to upstream.
 - Metrics listener is a small blocking plain-HTTP loop; counters are
   `std.sync.Shared<Mutex<MetricsState>>` shared by the HTTP, HTTPS, and metrics servers.
+
+## §9 P2 AWS SSO + SigV4
+
+- `aws_auth` config gained optional `session_name` (default `heme-proxy`) per the SSO cache
+  naming rule, plus optional `sso_oidc_url` / `sso_portal_url` overrides (must be `https://`).
+  Empty overrides use the plan's official `oidc.<region>.amazonaws.com` and
+  `portal.sso.<region>.amazonaws.com` endpoints. Overrides exist so local/smoke tests can
+  exercise the real edge HTTP + TLS path against a fake SSO/portal server. `sso_region` is
+  validated as lowercase letters/digits/hyphens.
+- `sso.blood` reads the two cache files described in the plan: `<sha1(startUrl)>.json`
+  (`accessToken`, `expiresAt`, optional `refreshToken`) and `<sha1(session_name)>.json`
+  (`clientId`, `clientSecret`, `expiresAt`). Extra cache-file keys are ignored by
+  `std.json`. A refreshed access token is kept only in memory and is never written back.
+  Refresh requires a currently unexpired registration file (`expiresAt` RFC3339); an
+  expired token without a refresh token/registration fails closed.
+- Role credentials refresh at `expiration - 5 min` (epoch-ms from the portal response).
+  On any refresh/portal failure the last good credentials are reused until their actual
+  expiration, then requests are rejected with 500 `aws_creds_unavailable` and audit
+  `rejected_by:"aws_creds_unavailable"`. Expired cached access tokens always trigger an
+  OIDC refresh before the portal call (property-tested with random expiry offsets and the
+  client stub). The shared cache holds its mutex only for snapshots/stores, not across
+  SSO HTTP calls; concurrent misses can still duplicate a refresh/portal fetch (no
+  single-flight lock, same as GCP). Secret/token cache values are zeroized on release.
+- `sigv4.blood` re-signs using the client's incoming `SignedHeaders` list (normalized,
+  sorted), always ensuring `host`, `x-amz-date`, and (when a session token is supplied)
+  `x-amz-security-token` are signed. The incoming credential scope's region/service are
+  validated and reused; the scope date is derived from `x-amz-date` (client value if
+  valid, otherwise `Clock.wall()` formatted as `YYYYMMDDTHHMMSSZ`). Existing
+  `x-amz-security-token` headers are replaced; the client's `Authorization` is dropped.
+  `x-amz-content-sha256` is preserved when present (`UNSIGNED-PAYLOAD` skips the body-size
+  cap); `STREAMING-*` payloads are rejected because aws-chunked signatures are not
+  rewritten.
+- Canonicalization: URI paths encode bytes per RFC3986 with uppercase `%XX` and preserve
+  existing `%XX` escapes; non-S3 services normalize empty/`.`/`..` segments while S3 keeps
+  the path verbatim. Queries encode keys/values and sort by encoded key then encoded value.
+  Header names are lowercased, whitespace trimmed/collapsed, and duplicate values joined
+  in received order. Note the proxy preflight rejects literal `.`/`..` paths with 400
+  `bad_path` before transforms, so those normalize-path vectors are reachable only through
+  the pure SigV4 API, not through the proxy; canonicalization still implements them.
+- Failure mapping: missing/malformed Authorization or signed headers -> 400
+  `aws_auth_invalid`; body over `max_request_body_bytes` without `UNSIGNED-PAYLOAD` -> 413
+  `body_too_large`; streaming payload -> 400 `aws_payload_unsupported`. Requests whose path
+  matches no `aws_auth` rule are untouched (and never fetch credentials, because AWS
+  preparation runs only after preflight + GCP/secrets continue).
+- Tests: all 34 official AWS SigV4 vectors from botocore `aws4_testsuite` are embedded in
+  `sigv4_tests.blood` (the saibotsivad mirror downloaded first had inconsistent
+  `.creq`/`.sts` for the two url-encoded vectors, so the botocore copy was used), plus
+  canonicalization/resign property tests. `sso_tests.blood` uses `http.Client.Stub` and
+  `Clock.Test`. `aws_auth_tests.blood` covers audit secret safety.
+- `scripts/smoke.sh` echo server is now `ThreadingHTTPServer` (the single-threaded server
+  blocked on a keep-alive connection after the SSE test while the proxy tried the fake SSO
+  endpoints) and serves fake OIDC/portal JSON. Smoke seeds an expired token plus
+  registration file, verifies the fake OIDC refresh + portal fetch and SigV4 re-sign through
+  a real TLS MITM request (dummy key id gone, scope matches, session-token header and body
+  forwarded, audit has `aws_auth`, AWS secrets absent from the log).
+- Live gate `aws sts get-caller-identity` against real AWS with the user's SSO session was
+  not run in this environment; it needs the user's real SSO cache/network. The local smoke
+  and stub tests cover the SSO refresh, portal fetch, and SigV4 re-signing paths.

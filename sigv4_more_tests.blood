@@ -1,0 +1,236 @@
+namespace heme_proxy;
+
+priv fn sv_header(name: str, value: str) -> Header {
+    Header { name: name.clone(), value: value.clone() }
+}
+
+priv fn sv_auth_headers(signed: str) -> Vec<Header> {
+    [
+        sv_header("Host", "example.amazonaws.com"),
+        sv_header("X-Amz-Date", "20150830T123600Z"),
+        sv_header(
+            "Authorization",
+            "AWS4-HMAC-SHA256 Credential=proxy-dummy/20150830/us-east-1/s3/aws4_request, SignedHeaders=${signed}, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+        ),
+    ]
+}
+
+test "sigv4 authorization parser accepts scopes and rejects malformed values" {
+    let raw: str = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+    match parse_sigv4_authorization(raw) {
+        Option.Some(a) => {
+            assert a.access_key == "AKIDEXAMPLE"
+            assert a.date == "20150830"
+            assert a.reg == "us-east-1"
+            assert a.service == "service"
+            assert a.signed_headers.len() == 2u64
+            assert a.signed_headers[0] == "host"
+            assert a.signed_headers[1] == "x-amz-date"
+        }
+        Option.None => assert false,
+    }
+    assert parse_sigv4_authorization("Bearer x") is Option.None
+    assert parse_sigv4_authorization("AWS4-HMAC-SHA256 Credential=AK/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date") is Option.None
+    assert parse_sigv4_authorization("AWS4-HMAC-SHA256 Credential=AK/bad/us-east-1/service/aws4_request, SignedHeaders=host, Signature=0000000000000000000000000000000000000000000000000000000000000000") is Option.None
+    assert parse_sigv4_authorization("AWS4-HMAC-SHA256 Credential=AK/20150830/US-EAST-1/service/aws4_request, SignedHeaders=host, Signature=0000000000000000000000000000000000000000000000000000000000000000") is Option.None
+    assert parse_sigv4_authorization("AWS4-HMAC-SHA256 Credential=AK/20150830/us-east-1/service/other, SignedHeaders=host, Signature=0000000000000000000000000000000000000000000000000000000000000000") is Option.None
+    assert parse_sigv4_authorization("AWS4-HMAC-SHA256 Credential=AK/20150830/us-east-1/service/aws4_request, SignedHeaders=host, Signature=short") is Option.None
+}
+
+test "sigv4 query canonicalization sorts encoded keys and values" {
+    assert canonical_query("") == ""
+    assert canonical_query("b=2&a=1") == "a=1&b=2"
+    assert canonical_query("a=2&a=1") == "a=1&a=2"
+    assert canonical_query("a=hello world&b=x%20y") == "a=hello%20world&b=x%20y"
+    assert canonical_query("flag&x=1") == "flag=&x=1"
+    assert canonical_query("k=a+b") == "k=a%2Bb"
+    assert canonical_query("z=1&a=2&a=1&m=3") == "a=1&a=2&m=3&z=1"
+}
+
+test "sigv4 canonical uri laws over random paths" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let segs: [str] = ["a", "b", "..", ".", "", "x y", "ሴ", "a%20b"]
+    for _ in 0..16 {
+        let count: u64 = rng.below(6u64) + 1u64
+        let raw: str = "/"
+        for i in 0..count {
+            if i > 0u64 { raw.push("/") }
+            raw.push(segs[rng.below(8u64)])
+        }
+        if rng.below(2u64) == 0u64 { raw.push("/") }
+        let canon: str = canonical_uri(raw, "service")
+        assert std.text.starts_with(canon, "/")
+        assert canonical_uri(canon, "service") == canon
+        assert !std.text.contains(canon, "//")
+        assert !std.text.contains(canon, "/./")
+        assert !std.text.contains(canon, "/../")
+        let s3: str = canonical_uri(raw, "s3")
+        assert std.text.starts_with(s3, "/")
+        assert !std.text.contains(s3, " ")
+    }
+    assert canonical_uri("/example/..", "service") == "/"
+    assert canonical_uri("//example//", "service") == "/example/"
+    assert canonical_uri("//example//", "s3") == "//example//"
+    assert canonical_uri("/example space/", "service") == "/example%20space/"
+    assert canonical_uri("/-._~0123456789ABCabc/", "service") == "/-._~0123456789ABCabc/"
+}
+
+test "sigv4 canonical headers are order, case and whitespace invariant" {
+    let signed: Vec<str> = ["host", "my-header", "x-amz-date"]
+    let a: Vec<Header> = [
+        sv_header("X-Amz-Date", " 20150830T123600Z "),
+        sv_header("My-Header", "  a   b  "),
+        sv_header("Host", "example.amazonaws.com"),
+    ]
+    let b: Vec<Header> = [
+        sv_header("host", "example.amazonaws.com"),
+        sv_header("MY-HEADER", "a b"),
+        sv_header("x-amz-date", "20150830T123600Z"),
+    ]
+    let ca: Option<str> = canonical_headers(a, signed)
+    let cb: Option<str> = canonical_headers(b, signed)
+    let Option.Some(ca_v) = ca else { assert false; return }
+    let Option.Some(cb_v) = cb else { assert false; return }
+    assert ca_v == cb_v
+    assert ca_v == "host:example.amazonaws.com\nmy-header:a b\nx-amz-date:20150830T123600Z\n"
+    let multi: Vec<Header> = [
+        sv_header("Host", "h"),
+        sv_header("My-Header", "v2"),
+        sv_header("My-Header", "v1"),
+        sv_header("X-Amz-Date", "20150830T123600Z"),
+    ]
+    match canonical_headers(multi, signed) {
+        Option.Some(v) => assert v == "host:h\nmy-header:v2,v1\nx-amz-date:20150830T123600Z\n",
+        Option.None => assert false,
+    }
+    let missing: Vec<Header> = [sv_header("Host", "h")]
+    assert canonical_headers(missing, ["host", "my-header"]) is Option.None
+}
+
+test "sigv4 resign always replaces credentials and signs session tokens" {
+    let headers: Vec<Header> = [
+        sv_header("Host", "example.amazonaws.com"),
+        sv_header("X-Amz-Date", "20150830T123600Z"),
+        sv_header(
+            "Authorization",
+            "AWS4-HMAC-SHA256 Credential=proxy-dummy/20150830/us-east-1/execute-api/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+        ),
+    ]
+    let body: Vec<u8> = std.bytes.of_str("{\"x\":1}")
+    let now: std.time.Timestamp = std.time.Timestamp { ns: 0i64 }
+    let a: Result<ResignedRequest, ResignError> = resign_request(
+        "POST", "/v1/x", "b=2&a=1", headers, body, "ASIAFIRST", "secret-one", "token-one", now, 1024u64,
+    )
+    let Result.Ok(first) = a else { assert false; return }
+    assert first.authorization != "0000000000000000000000000000000000000000000000000000000000000000"
+    assert std.text.contains(first.authorization, "Credential=ASIAFIRST/20150830/us-east-1/execute-api/aws4_request")
+    assert std.text.contains(first.authorization, "SignedHeaders=host;x-amz-date;x-amz-security-token")
+    assert std.text.contains(first.canonical_request, "\na=1&b=2\n")
+    let saw_auth: bool = false
+    let saw_token: bool = false
+    for i in 0..first.headers.len() {
+        let h: Header = first.headers[i]
+        if h.name == "Authorization" { saw_auth = true }
+        if h.name == "X-Amz-Security-Token" { saw_token = h.value == "token-one" }
+    }
+    assert saw_auth
+    assert saw_token
+    let headers2: Vec<Header> = [
+        sv_header("Host", "example.amazonaws.com"),
+        sv_header("X-Amz-Date", "20150830T123600Z"),
+        sv_header(
+            "Authorization",
+            "AWS4-HMAC-SHA256 Credential=proxy-dummy/20150830/us-east-1/execute-api/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+        ),
+    ]
+    let b: Result<ResignedRequest, ResignError> = resign_request(
+        "POST", "/v1/x", "b=2&a=1", headers2, std.bytes.of_str("{\"x\":1}"), "ASIASECOND", "secret-two", "token-two", now, 1024u64,
+    )
+    let Result.Ok(second) = b else { assert false; return }
+    assert first.string_to_sign != second.string_to_sign
+    assert first.authorization != second.authorization
+}
+
+test "sigv4 resign enforces payload rules and missing inputs" {
+    let now: std.time.Timestamp = std.time.Timestamp { ns: 0i64 }
+    let base: Vec<Header> = sv_auth_headers("host;x-amz-date")
+    let big: Vec<u8> = std.bytes.of_str("0123456789")
+    let sized: Result<ResignedRequest, ResignError> = resign_request(
+        "POST", "/", "", base, big, "AK", "SK", "", now, 5u64,
+    )
+    assert sized is Result.Err { error: ResignError.BodyTooLarge }
+    let headers2: Vec<Header> = [
+        sv_header("Host", "example.amazonaws.com"),
+        sv_header("X-Amz-Date", "20150830T123600Z"),
+        sv_header("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD"),
+        sv_header(
+            "Authorization",
+            "AWS4-HMAC-SHA256 Credential=proxy-dummy/20150830/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+        ),
+    ]
+    match resign_request("PUT", "/obj", "", headers2, std.bytes.of_str("0123456789"), "AK", "SK", "", now, 5u64) {
+        Result.Ok(r) => {
+            assert std.text.ends_with(r.canonical_request, "UNSIGNED-PAYLOAD")
+            assert std.text.contains(r.canonical_request, "x-amz-content-sha256:UNSIGNED-PAYLOAD\n")
+        }
+        Result.Err(_) => assert false,
+    }
+    let headers3: Vec<Header> = [
+        sv_header("Host", "example.amazonaws.com"),
+        sv_header("X-Amz-Date", "20150830T123600Z"),
+        sv_header("X-Amz-Content-Sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"),
+        sv_header(
+            "Authorization",
+            "AWS4-HMAC-SHA256 Credential=proxy-dummy/20150830/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+        ),
+    ]
+    let streaming: Result<ResignedRequest, ResignError> = resign_request(
+        "PUT", "/obj", "", headers3, Vec.new(), "AK", "SK", "", now, 1024u64,
+    )
+    assert streaming is Result.Err { error: ResignError.UnsupportedPayload }
+    let no_auth: Result<ResignedRequest, ResignError> = resign_request(
+        "GET", "/", "", [sv_header("Host", "h")], Vec.new(), "AK", "SK", "", now, 1024u64,
+    )
+    assert no_auth is Result.Err { error: ResignError.InvalidAuthorization }
+    let missing_signed: Result<ResignedRequest, ResignError> = resign_request(
+        "GET", "/", "", sv_auth_headers("host;x-amz-date;x-missing"), Vec.new(), "AK", "SK", "", now, 1024u64,
+    )
+    assert missing_signed is Result.Err { error: ResignError.MissingSignedHeader }
+    let headers4: Vec<Header> = sv_auth_headers("host;x-amz-date")
+    let Result.Ok(filled) = resign_request("GET", "/", "", headers4, Vec.new(), "AK", "SK", "", std.time.Timestamp { ns: 1_440_986_160_000_000_000i64 }, 1024u64) else {
+        assert false
+        return
+    }
+    assert std.text.contains(filled.authorization, "Credential=AK/20150830/us-east-1/s3/aws4_request")
+}
+
+test "sigv4 signing laws hold over random requests" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let methods: [str] = ["GET", "POST", "PUT", "DELETE"]
+    for _ in 0..12 {
+        let method: str = methods[rng.below(4u64)].clone()
+        let headers: Vec<Header> = [
+            sv_header("Host", "example.amazonaws.com"),
+            sv_header("X-Amz-Date", format_amz_date(std.time.Timestamp { ns: (rng.below(1_900_000_000u64) * 1_000_000_000u64).to_i64() })),
+            sv_header(
+                "Authorization",
+                "AWS4-HMAC-SHA256 Credential=proxy-dummy/20150830/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        ]
+        let k: u64 = rng.below(1000u64)
+        let query: str = "b=${k}&a=1"
+        let res: Result<ResignedRequest, ResignError> = resign_request(
+            method, "/bucket/key", query, headers, Vec.new(), "ASIAKEY", "secret", "session", std.time.Timestamp { ns: 0i64 }, 1024u64,
+        )
+        match res {
+            Result.Ok(r) => {
+                assert std.text.contains(r.authorization, "Credential=ASIAKEY/")
+                assert !std.text.contains(r.authorization, "proxy-dummy")
+                assert std.text.contains(r.canonical_request, "\na=1&b=${k}\n")
+                assert std.text.contains(r.canonical_request, "host:example.amazonaws.com\n")
+                assert std.text.ends_with(r.string_to_sign, std.enc.hex_str(std.crypto.sha256(r.canonical_request)))
+            }
+            Result.Err(_) => assert false,
+        }
+    }
+}

@@ -75,6 +75,9 @@ pub struct AwsAuthConfig {
     pub account_id: str
     pub role_name: str
     pub rules: Vec<Rule>
+    pub session_name: str = "heme-proxy"
+    pub sso_oidc_url: str = ""
+    pub sso_portal_url: str = ""
 }
 
 pub struct ConfigError {
@@ -323,7 +326,7 @@ priv fn parse_gcp(v: toml.Value, ctx: str) -> GcpAuthConfig fails { ConfigError 
 }
 
 priv fn parse_aws(v: toml.Value, ctx: str) -> AwsAuthConfig fails { ConfigError } {
-    check_keys(v, ctx, ["sso_cache_dir", "sso_start_url", "sso_region", "account_id", "role_name", "rules"])?
+    check_keys(v, ctx, ["sso_cache_dir", "sso_start_url", "sso_region", "account_id", "role_name", "rules", "session_name", "sso_oidc_url", "sso_portal_url"])?
     AwsAuthConfig {
         sso_cache_dir: req_str(v, "sso_cache_dir", ctx)?,
         sso_start_url: req_str(v, "sso_start_url", ctx)?,
@@ -331,6 +334,9 @@ priv fn parse_aws(v: toml.Value, ctx: str) -> AwsAuthConfig fails { ConfigError 
         account_id: req_str(v, "account_id", ctx)?,
         role_name: req_str(v, "role_name", ctx)?,
         rules: parse_rules_field(v, "rules", ctx)?,
+        session_name: opt_str(v, "session_name", "heme-proxy"),
+        sso_oidc_url: opt_str(v, "sso_oidc_url", ""),
+        sso_portal_url: opt_str(v, "sso_portal_url", ""),
     }
 }
 
@@ -490,8 +496,17 @@ pub fn validate_config(cfg: Config) fails { ConfigError } {
     }
     for i in 0..cfg.aws_auth.len() {
         let a: AwsAuthConfig = cfg.aws_auth[i]
-        if a.sso_cache_dir.len() == 0u64 || a.sso_start_url.len() == 0u64 || a.sso_region.len() == 0u64 || a.account_id.len() == 0u64 || a.role_name.len() == 0u64 {
+        if a.sso_cache_dir.len() == 0u64 || a.sso_start_url.len() == 0u64 || a.sso_region.len() == 0u64 || a.account_id.len() == 0u64 || a.role_name.len() == 0u64 || a.session_name.len() == 0u64 {
             fail cfg_fail("aws_auth[${i}]: fields must not be empty")
+        }
+        if !valid_region(a.sso_region) {
+            fail cfg_fail("aws_auth[${i}].sso_region: invalid region '${a.sso_region}'")
+        }
+        if a.sso_oidc_url.len() > 0u64 && !std.text.starts_with(a.sso_oidc_url, "https://") {
+            fail cfg_fail("aws_auth[${i}].sso_oidc_url: must be an https URL")
+        }
+        if a.sso_portal_url.len() > 0u64 && !std.text.starts_with(a.sso_portal_url, "https://") {
+            fail cfg_fail("aws_auth[${i}].sso_portal_url: must be an https URL")
         }
         for r in a.rules {
             if !rule_covered(cfg.allowlist.rules, r) {

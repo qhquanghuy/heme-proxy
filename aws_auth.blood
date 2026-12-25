@@ -1,0 +1,65 @@
+namespace heme_proxy;
+
+/// Pure AWS transform: re-signs matching requests with pre-resolved SSO credentials.
+pub fn apply_aws_auth(
+    aws_cfg: Vec<AwsAuthConfig>,
+    creds: Option<AwsCredentials>,
+    now: std.time.Timestamp,
+    max_body: u64,
+    move req: Req,
+    mut trace: AuditTrace,
+) -> (Req, Outcome) {
+    let Option.Some(_) = aws_match_index(aws_cfg, req.host, req.method, req.path, req.tls) else {
+        return (req, Outcome.Continue)
+    }
+    let Option.Some(c) = creds else {
+        let annotations: Vec<Annotation> = [
+            Annotation { key: "reason", value: "aws_creds_unavailable" },
+        ]
+        trace.record("aws_auth", "reject", move annotations)
+        return (req, Outcome.Reject { status: 500u16, reason: "aws_creds_unavailable" })
+    }
+    let signed_res: Result<ResignedRequest, ResignError> = resign_request(
+        req.method,
+        req.path,
+        req.query,
+        req.headers,
+        req.body,
+        c.access_key_id,
+        c.secret_access_key,
+        c.session_token,
+        now,
+        max_body,
+    )
+    match signed_res {
+        Result.Ok(signed) => {
+            let out_req: Req = Req {
+                host: req.host.clone(),
+                method: req.method.clone(),
+                path: req.path.clone(),
+                port: req.port,
+                query: req.query.clone(),
+                tls: req.tls,
+                headers: signed.headers,
+                body: req.body.clone(),
+            }
+            let annotations: Vec<Annotation> = [
+                Annotation { key: "action", value: "resign" },
+            ]
+            trace.record("aws_auth", "continue", move annotations)
+            (out_req, Outcome.Continue)
+        }
+        Result.Err(err) => {
+            let (status, reason): (u16, str) = match err {
+                ResignError.BodyTooLarge => (413u16, "body_too_large"),
+                ResignError.UnsupportedPayload => (400u16, "aws_payload_unsupported"),
+                _ => (400u16, "aws_auth_invalid"),
+            }
+            let annotations: Vec<Annotation> = [
+                Annotation { key: "reason", value: reason.clone() },
+            ]
+            trace.record("aws_auth", "reject", move annotations)
+            (req, Outcome.Reject { status, reason })
+        }
+    }
+}

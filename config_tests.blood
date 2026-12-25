@@ -249,3 +249,25 @@ test "allowlist coverage laws over random hosts" (seed: u64) {
 priv fn cfg_true(cfg: Config) -> bool {
     cfg.allowlist.rules.len() == 1u64
 }
+
+test "aws_auth optional session and endpoint overrides parse and validate" {
+    let base: str = example_config()
+    let default_cfg: Config = parse_config(base)?
+    assert default_cfg.aws_auth[0].session_name == "heme-proxy"
+    assert default_cfg.aws_auth[0].sso_oidc_url == ""
+    assert default_cfg.aws_auth[0].sso_portal_url == ""
+    let custom_text: str = std.text.replace(
+        base,
+        "role_name = \"DeveloperAccess\"",
+        "role_name = \"DeveloperAccess\"\nsession_name = \"heme-proxy-smoke\"\nsso_oidc_url = \"https://localhost:9443/token\"\nsso_portal_url = \"https://localhost:9443/portal\"",
+    )
+    assert std.text.contains(custom_text, "session_name = \"heme-proxy-smoke\"")
+    let custom: Config = parse_config(custom_text)?
+    assert custom.aws_auth[0].session_name == "heme-proxy-smoke"
+    assert custom.aws_auth[0].sso_oidc_url == "https://localhost:9443/token"
+    assert custom.aws_auth[0].sso_portal_url == "https://localhost:9443/portal"
+    assert rejects_config(std.text.replace(base, "sso_region = \"ap-southeast-1\"", "sso_region = \"AP-SOUTH-1\""))
+    assert rejects_config(std.text.replace(base, "role_name = \"DeveloperAccess\"", "role_name = \"DeveloperAccess\"\nsso_oidc_url = \"http://insecure/token\""))
+    assert rejects_config(std.text.replace(base, "role_name = \"DeveloperAccess\"", "role_name = \"DeveloperAccess\"\nsso_portal_url = \"http://insecure/portal\""))
+    assert rejects_config(std.text.replace(base, "role_name = \"DeveloperAccess\"", "role_name = \"DeveloperAccess\"\nsession_name = \"\""))
+}

@@ -152,11 +152,14 @@ priv fn bump_metrics(
 priv fn release_caches(
     move secrets_cache: std.sync.Mutex<SecretCache>,
     move gcp_cache: std.sync.Mutex<GcpTokenCache>,
+    move aws_cache: std.sync.Mutex<AwsCredsCache>,
 ) {
     let secrets: SecretCache = std.sync.Mutex.into_inner<SecretCache>(move secrets_cache)
     secrets.wipe()
     let gcp: GcpTokenCache = std.sync.Mutex.into_inner<GcpTokenCache>(move gcp_cache)
     gcp.wipe()
+    let aws: AwsCredsCache = std.sync.Mutex.into_inner<AwsCredsCache>(move aws_cache)
+    aws.wipe()
 }
 
 priv fn prepare_credentials(
@@ -191,6 +194,7 @@ priv fn handle_proxy_request(
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
     secrets_cache: std.sync.Mutex<SecretCache>,
     gcp_cache: std.sync.Mutex<GcpTokenCache>,
+    aws_cache: std.sync.Mutex<AwsCredsCache>,
     pending: std.sync.Mutex<Map<u64, PendingAudit>>,
     meta: http.RequestMeta,
     tls: bool,
@@ -220,7 +224,7 @@ priv fn handle_proxy_request(
                 after_pre.path,
                 after_pre.tls,
             )
-            apply_credentials(
+            let (cred_req, cred_outcome): (Req, Outcome) = apply_credentials(
                 cfg.gcp_auth,
                 gcp_token,
                 swaps,
@@ -228,6 +232,27 @@ priv fn handle_proxy_request(
                 move after_pre,
                 mut trace,
             )
+            match cred_outcome {
+                Outcome.Continue => {
+                    let aws_creds: Option<AwsCredentials> = prepare_aws_credentials_cached(
+                        aws_cache,
+                        cfg.aws_auth,
+                        cred_req.host,
+                        cred_req.method,
+                        cred_req.path,
+                        cred_req.tls,
+                    )
+                    apply_aws_auth(
+                        cfg.aws_auth,
+                        aws_creds,
+                        std.sys.Clock.wall(),
+                        cfg.proxy.max_request_body_bytes,
+                        move cred_req,
+                        mut trace,
+                    )
+                }
+                other => (cred_req, other),
+            }
         }
         other => (after_pre, other),
     }
@@ -286,8 +311,9 @@ pub layer ProxyExchange(
 ): http.Exchange needs { http.Client, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let secrets_cache: std.sync.Mutex<SecretCache> = std.sync.Mutex.new<SecretCache>(SecretCache.new())
     let gcp_cache: std.sync.Mutex<GcpTokenCache> = std.sync.Mutex.new<GcpTokenCache>(GcpTokenCache.new())
+    let aws_cache: std.sync.Mutex<AwsCredsCache> = std.sync.Mutex.new<AwsCredsCache>(AwsCredsCache.new())
     let pending: std.sync.Mutex<Map<u64, PendingAudit>> = std.sync.Mutex.new<Map<u64, PendingAudit>>(Map.new<u64, PendingAudit>())
-    defer release_caches(move secrets_cache, move gcp_cache)
+    defer release_caches(move secrets_cache, move gcp_cache, move aws_cache)
     defer release_pending(move pending)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -302,7 +328,7 @@ pub layer ProxyExchange(
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        handle_proxy_request(cfg, metrics, secrets_cache, gcp_cache, pending, meta, tls, mut req)
+        handle_proxy_request(cfg, metrics, secrets_cache, gcp_cache, aws_cache, pending, meta, tls, mut req)
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {

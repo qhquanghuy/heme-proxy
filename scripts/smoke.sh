@@ -51,12 +51,33 @@ printf '%s' '{"type":"authorized_user","client_id":"cid","client_secret":"sec","
 
 cat >"$d/echo.py" <<'PY'
 import json, socket, ssl, sys, time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def _handle(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+        if self.path.startswith("/oidc/token"):
+            out = json.dumps({"accessToken": "smoke-sso-access-token", "expiresIn": 3600}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        if self.path.startswith("/sso/portal"):
+            out = json.dumps({"roleCredentials": {
+                "accessKeyId": "ASIASMOKEAWSKEY",
+                "secretAccessKey": "smoke-aws-secret-key-123",
+                "sessionToken": "smoke-aws-session-token-456",
+                "expiration": 4102444800000,
+            }}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
         if self.path.startswith("/api/v1/sse"):
             payload = b"data: one\n\ndata: two\n\n"
             self.send_response(200)
@@ -71,6 +92,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         out = json.dumps({"method": self.command, "path": self.path,
                           "authorization": self.headers.get("Authorization"),
+                          "x-amz-security-token": self.headers.get("X-Amz-Security-Token"),
                           "body": body.decode("utf-8", "replace")}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -82,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 port, cert, key = int(sys.argv[1]), sys.argv[2], sys.argv[3]
-server = HTTPServer(("127.0.0.1", port), Handler)
+server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
 server.socket = ctx.wrap_socket(server.socket, server_side=True)
@@ -119,6 +141,9 @@ host = "localhost"
 paths = ["/tls-only/*"]
 require_tls = true
 [[allowlist.rules]]
+host = "localhost"
+paths = ["/aws/*"]
+[[allowlist.rules]]
 host = "oauth2.googleapis.com"
 methods = ["POST"]
 paths = ["/token"]
@@ -140,7 +165,27 @@ scopes = ["https://www.googleapis.com/auth/cloud-platform.readonly"]
 [[gcp_auth.rules]]
 host = "oauth2.googleapis.com"
 require_tls = true
+
+[[aws_auth]]
+sso_cache_dir = "$d/sso"
+sso_start_url = "https://example.awsapps.com/start"
+sso_region = "ap-southeast-1"
+account_id = "123456789012"
+role_name = "DeveloperAccess"
+session_name = "heme-proxy"
+sso_oidc_url = "https://localhost:${target_port}/oidc/token"
+sso_portal_url = "https://localhost:${target_port}/sso/portal"
+[[aws_auth.rules]]
+host = "localhost"
+paths = ["/aws/*"]
+require_tls = true
 EOF
+
+mkdir -p "$d/sso"
+sso_start_sha=$(printf '%s' "https://example.awsapps.com/start" | sha1sum | cut -d' ' -f1)
+sso_session_sha=$(printf '%s' "heme-proxy" | sha1sum | cut -d' ' -f1)
+printf '%s' '{"startUrl":"https://example.awsapps.com/start","region":"ap-southeast-1","accessToken":"smoke-expired-access-token","expiresAt":"2020-01-01T00:00:00Z","refreshToken":"smoke-refresh-token"}' >"$d/sso/${sso_start_sha}.json"
+printf '%s' '{"clientId":"smoke-client","clientSecret":"smoke-client-secret","expiresAt":"2099-01-01T00:00:00Z"}' >"$d/sso/${sso_session_sha}.json"
 
 "${py[@]}" "$d/echo.py" "$target_port" "$d/server.crt" "$d/server.key" >"$d/echo.log" 2>&1 &
 echo_pid=$!
@@ -187,6 +232,22 @@ stub=$("${local_curl[@]}" --connect-to "oauth2.googleapis.com:443:127.0.0.1:${ht
 [[ "$stub" == '{"access_token":"iron-proxy-stub-token","expires_in":3600,"token_type":"Bearer"}' ]]
 echo "ok   gcp token endpoint stub is byte-exact"
 
+aws_date="20261225T120000Z"
+aws_dummy_auth="AWS4-HMAC-SHA256 Credential=proxy-dummy/20261225/ap-southeast-1/execute-api/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000"
+out=$("${local_curl[@]}" -H "X-Amz-Date: ${aws_date}" -H "Content-Type: application/json" -H "Authorization: ${aws_dummy_auth}" \
+  --data '{"hello":"world"}' "https://localhost:${target_port}/aws/v1/test")
+grep -Fq "Credential=ASIASMOKEAWSKEY/20261225/ap-southeast-1/execute-api/aws4_request" <<<"$out"
+if grep -Fq "proxy-dummy" <<<"$out"; then
+  echo "FAIL aws sigv4 dummy key id survived re-signing" >&2
+  exit 1
+fi
+grep -Fq "SignedHeaders=content-type;host;x-amz-date;x-amz-security-token" <<<"$out"
+grep -Fq "smoke-aws-session-token-456" <<<"$out"
+grep -Fq "hello" <<<"$out"
+sleep 0.1
+grep -Fq '"name":"aws_auth"' "$d/proxy.log"
+echo "ok   aws sso refresh and sigv4 re-sign through TLS MITM"
+
 out=$("${local_curl[@]}" "https://localhost:${target_port}/other")
 grep -Fq '"path": "/other"' <<<"$out"
 sleep 0.1
@@ -204,6 +265,10 @@ echo "ok   metrics endpoint responds"
 
 if grep -Fq "$real" "$d/proxy.log" || grep -Fq "$real" "$d/config.toml"; then
   echo "FAIL secret leaked into log or config" >&2
+  exit 1
+fi
+if grep -Fq "smoke-aws-secret-key-123" "$d/proxy.log" || grep -Fq "smoke-aws-session-token-456" "$d/proxy.log" || grep -Fq "smoke-sso-access-token" "$d/proxy.log"; then
+  echo "FAIL aws credential leaked into proxy log" >&2
   exit 1
 fi
 echo "ok   proxy log and config do not contain real secret"

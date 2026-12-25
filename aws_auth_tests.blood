@@ -1,0 +1,173 @@
+namespace heme_proxy;
+
+priv fn aws_test_cfg(host: str, paths: Vec<str>, require_tls: bool) -> AwsAuthConfig {
+    AwsAuthConfig {
+        sso_cache_dir: "",
+        sso_start_url: "https://example.awsapps.com/start",
+        sso_region: "ap-southeast-1",
+        account_id: "123456789012",
+        role_name: "DeveloperAccess",
+        rules: [Rule {
+            host: host.clone(),
+            methods: Vec.new(),
+            paths: paths.clone(),
+            require_tls,
+        }],
+        session_name: "heme-proxy",
+        sso_oidc_url: "",
+        sso_portal_url: "",
+    }
+}
+
+priv fn aws_test_creds(key: str, secret: str, token: str) -> AwsCredentials {
+    AwsCredentials {
+        access_key_id: key.clone(),
+        secret_access_key: secret.clone(),
+        session_token: token.clone(),
+        expires_at_ms: 4_102_444_800_000u64,
+    }
+}
+
+priv fn aws_test_req(host: str, path: str, tls: bool) -> Req {
+    Req {
+        host: host.clone(),
+        method: "GET",
+        path: path.clone(),
+        port: if tls { 443u16 } else { 80u16 },
+        query: "b=2&a=1",
+        tls,
+        headers: [
+            Header { name: "Host", value: host.clone() },
+            Header { name: "X-Amz-Date", value: "20150830T123600Z" },
+            Header {
+                name: "Authorization",
+                value: "AWS4-HMAC-SHA256 Credential=proxy-dummy/20150830/ap-southeast-1/execute-api/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+            },
+        ],
+        body: Vec.new(),
+    }
+}
+
+test "aws_auth re-signs matching requests and leaves others untouched" {
+    let cfg: Vec<AwsAuthConfig> = [aws_test_cfg("*.amazonaws.com", Vec.new(), true)]
+    let now: std.time.Timestamp = std.time.Timestamp { ns: 0i64 }
+    let creds: Option<AwsCredentials> = Option.Some(aws_test_creds("ASIAREAL", "real-secret", "real-session"))
+    let req: Req = aws_test_req("execute-api.ap-southeast-1.amazonaws.com", "/prod/x", true)
+    let trace: AuditTrace = AuditTrace.empty()
+    let (out_req, outcome): (Req, Outcome) = apply_aws_auth(cfg, creds, now, 1024u64, move req, mut trace)
+    assert outcome is Outcome.Continue
+    assert trace.records.len() == 1u64
+    assert trace.records[0].name == "aws_auth"
+    assert trace.records[0].action == "continue"
+    assert trace.records[0].annotations[0].value == "resign"
+    let mut_found_auth: str = ""
+    let mut_found_token: str = ""
+    for i in 0..out_req.headers.len() {
+        if out_req.headers[i].name == "Authorization" { mut_found_auth = out_req.headers[i].value.clone() }
+        if out_req.headers[i].name == "X-Amz-Security-Token" { mut_found_token = out_req.headers[i].value.clone() }
+    }
+    assert std.text.contains(mut_found_auth, "Credential=ASIAREAL/20150830/ap-southeast-1/execute-api/aws4_request")
+    assert !std.text.contains(mut_found_auth, "proxy-dummy")
+    assert std.text.contains(mut_found_auth, "SignedHeaders=host;x-amz-date;x-amz-security-token")
+    assert mut_found_token == "real-session"
+    assert out_req.body.len() == 0u64
+    assert out_req.query == "b=2&a=1"
+
+    let nonmatch: Req = aws_test_req("example.com", "/x", true)
+    let trace2: AuditTrace = AuditTrace.empty()
+    let (_, outcome2): (Req, Outcome) = apply_aws_auth(cfg, Option.None, now, 1024u64, move nonmatch, mut trace2)
+    assert outcome2 is Outcome.Continue
+    assert trace2.records.len() == 0u64
+
+    let plain: Req = aws_test_req("execute-api.ap-southeast-1.amazonaws.com", "/prod/x", false)
+    let trace3: AuditTrace = AuditTrace.empty()
+    let (_, outcome3): (Req, Outcome) = apply_aws_auth(cfg, Option.None, now, 1024u64, move plain, mut trace3)
+    assert outcome3 is Outcome.Continue
+    assert trace3.records.len() == 0u64
+}
+
+test "aws_auth rejects missing creds and invalid or oversized payloads" {
+    let cfg: Vec<AwsAuthConfig> = [aws_test_cfg("*.amazonaws.com", Vec.new(), false)]
+    let now: std.time.Timestamp = std.time.Timestamp { ns: 0i64 }
+    let req: Req = aws_test_req("s3.ap-southeast-1.amazonaws.com", "/bucket/key", true)
+    let trace: AuditTrace = AuditTrace.empty()
+    let (_, outcome): (Req, Outcome) = apply_aws_auth(cfg, Option.None, now, 1024u64, move req, mut trace)
+    assert outcome is Outcome.Reject { status: 500u16, reason: "aws_creds_unavailable" }
+    assert trace.records[0].action == "reject"
+    assert trace.records[0].annotations[0].value == "aws_creds_unavailable"
+
+    let unsigned: Req = Req {
+        host: "s3.ap-southeast-1.amazonaws.com",
+        method: "GET",
+        path: "/bucket/key",
+        port: 443u16,
+        query: "",
+        tls: true,
+        headers: [Header { name: "Host", value: "s3.ap-southeast-1.amazonaws.com" }],
+        body: Vec.new(),
+    }
+    let creds: Option<AwsCredentials> = Option.Some(aws_test_creds("ASIA", "sec", "tok"))
+    let trace2: AuditTrace = AuditTrace.empty()
+    let (_, outcome2): (Req, Outcome) = apply_aws_auth(cfg, creds, now, 1024u64, move unsigned, mut trace2)
+    assert outcome2 is Outcome.Reject { status: 400u16, reason: "aws_auth_invalid" }
+    assert trace2.records[0].name == "aws_auth"
+    assert trace2.records[0].annotations[0].value == "aws_auth_invalid"
+
+    let big: Req = Req {
+        host: "s3.ap-southeast-1.amazonaws.com",
+        method: "PUT",
+        path: "/bucket/key",
+        port: 443u16,
+        query: "",
+        tls: true,
+        headers: aws_test_req("s3.ap-southeast-1.amazonaws.com", "/bucket/key", true).headers,
+        body: std.bytes.of_str("0123456789"),
+    }
+    let trace3: AuditTrace = AuditTrace.empty()
+    let (_, outcome3): (Req, Outcome) = apply_aws_auth(cfg, creds, now, 5u64, move big, mut trace3)
+    assert outcome3 is Outcome.Reject { status: 413u16, reason: "body_too_large" }
+
+    let streaming_headers: Vec<Header> = [
+        Header { name: "Host", value: "s3.ap-southeast-1.amazonaws.com" },
+        Header { name: "X-Amz-Date", value: "20150830T123600Z" },
+        Header { name: "X-Amz-Content-Sha256", value: "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" },
+        Header {
+            name: "Authorization",
+            value: "AWS4-HMAC-SHA256 Credential=proxy-dummy/20150830/ap-southeast-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+        },
+    ]
+    let stream_req: Req = Req {
+        host: "s3.ap-southeast-1.amazonaws.com",
+        method: "PUT",
+        path: "/bucket/key",
+        port: 443u16,
+        query: "",
+        tls: true,
+        headers: streaming_headers,
+        body: Vec.new(),
+    }
+    let trace4: AuditTrace = AuditTrace.empty()
+    let (_, outcome4): (Req, Outcome) = apply_aws_auth(cfg, creds, now, 1024u64, move stream_req, mut trace4)
+    assert outcome4 is Outcome.Reject { status: 400u16, reason: "aws_payload_unsupported" }
+}
+
+test "aws_auth audit lines never contain aws secrets" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let cfg: Vec<AwsAuthConfig> = [aws_test_cfg("*.amazonaws.com", Vec.new(), true)]
+    let now: std.time.Timestamp = std.time.Timestamp { ns: 0i64 }
+    for _ in 0..12 {
+        let key: str = "ASIA${rng.below(1_000_000_000u64)}"
+        let secret: str = "secret-${rng.below(1_000_000_000u64)}-${seed}"
+        let session: str = "session-${rng.below(1_000_000_000u64)}-${seed}"
+        let creds: Option<AwsCredentials> = Option.Some(aws_test_creds(key, secret, session))
+        let req: Req = aws_test_req("s3.ap-southeast-1.amazonaws.com", "/bucket/key", true)
+        let trace: AuditTrace = AuditTrace.empty()
+        let (_, outcome): (Req, Outcome) = apply_aws_auth(cfg, creds, now, 1024u64, move req, mut trace)
+        assert outcome is Outcome.Continue
+        let line: str = format_entry("s3.ap-southeast-1.amazonaws.com", "GET", "/bucket/key", trace, 200u16, 1u64, "")
+        assert !std.text.contains(line, secret)
+        assert !std.text.contains(line, session)
+        assert !std.text.contains(line, key)
+        assert std.text.contains(line, "\"name\":\"aws_auth\"")
+    }
+}
