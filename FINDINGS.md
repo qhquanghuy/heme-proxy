@@ -36,3 +36,18 @@
   addition to `grant_type`, `client_id`, `client_secret`, and `refresh_token`.
 - Metadata token endpoints still pass through the allowlist first, so a box that uses
   `metadata.google.internal` must allowlist that host explicitly.
+
+## §8.6 Certificates
+
+- `tls.cert_leaf_p256` parses its host through `ServerName.parse`, which rejects `*`, so
+  it cannot issue `*.example.com` SANs. `certs.blood` keeps `cert_leaf_p256` for concrete
+  hosts and builds wildcard leaf DER with public `tls.DerReader`/DER writer helpers and
+  `tls.ecdsa_p256_sign`, then verifies it with `tls.verify_server_chain` in tests.
+- A `*.example.com` certificate only covers one leftmost label (RFC 9525), while the
+  allowlist `*.example.com` pattern covers the apex and deeper subdomains too. Hosts such
+  as `example.com` or `a.b.example.com` need explicit allowlist entries to pass TLS
+  name verification.
+- Allowlist pattern `*` has no certificate representation and is skipped by
+  `distinct_hosts`; HTTPS handshakes to hosts covered only by `*` fail SNI matching.
+- CA key is loaded from PKCS#8 PEM by walking PrivateKeyInfo with `tls.DerReader` to the
+  P-256 ECPrivateKey scalar (no raw-key config fallback needed).

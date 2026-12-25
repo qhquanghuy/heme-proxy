@@ -91,3 +91,121 @@ test "leaves for random hosts verify against one CA" (seed: u64) {
         }
     }
 }
+
+priv fn rejects_load(cert_pem: Vec<u8>, key_pem: Vec<u8>) -> bool {
+    try {
+        let _ = load_ca(cert_pem, key_pem)?
+        false
+    } catch {
+        CertsError { .. } => true,
+    }
+}
+
+test "load_ca reads PEM cert and PKCS8 P-256 key and signs leaves" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let now = std.sys.Clock.wall()
+        let validity = base_validity()
+        let ca = generate_ca("heme-proxy CA", validity)?
+        let loaded: LoadedCa = load_ca(ca.cert_pem, ca.key_pem)?
+        assert loaded.key == ca.key
+        assert std.bytes.eq(loaded.cert_der.view_of(), ca.cert_der.view_of())
+        let leaf = leaf_for("localhost", validity, loaded.cert_der.view_of(), loaded.key)?
+        let blocks = pem_blocks(leaf.chain_pem.view_of(), "CERTIFICATE")
+        let verified = verify_chain("localhost", loaded.cert_der.view_of(), blocks[0].view_of(), now)?
+        assert verified.chain_len == 1
+        assert rejects_load(std.bytes.of_str("nope"), ca.key_pem)
+        assert rejects_load(ca.cert_pem, std.bytes.of_str("nope"))
+        let swapped_label: Vec<u8> = std.bytes.of_str("-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n")
+        assert rejects_load(ca.cert_pem, swapped_label)
+    }
+}
+
+test "wildcard leaf signs and verifies for subdomains only" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let now = std.sys.Clock.wall()
+        let validity = base_validity()
+        let ca = generate_ca("heme-proxy CA", validity)?
+        let leaf = leaf_for_pattern("*.example.test", validity, ca.cert_der.view_of(), ca.key)?
+        let blocks = pem_blocks(leaf.chain_pem.view_of(), "CERTIFICATE")
+        assert blocks.len() == 2
+        let ok = verify_chain("api.example.test", ca.cert_der.view_of(), blocks[0].view_of(), now)?
+        assert ok.chain_len == 1
+        let deep_rejected: bool = try {
+            let _ = verify_chain("x.y.example.test", ca.cert_der.view_of(), blocks[0].view_of(), now)?
+            false
+        } catch {
+            tls.CertRejected { fault, .. } => fault == tls.CertError.NameMismatch
+            tls.BadServerName { .. } => false
+        }
+        assert deep_rejected
+        let apex_rejected: bool = try {
+            let _ = verify_chain("example.test", ca.cert_der.view_of(), blocks[0].view_of(), now)?
+            false
+        } catch {
+            tls.CertRejected { fault, .. } => fault == tls.CertError.NameMismatch
+            tls.BadServerName { .. } => false
+        }
+        assert apex_rejected
+        let other_rejected: bool = try {
+            let _ = verify_chain("evil.test", ca.cert_der.view_of(), blocks[0].view_of(), now)?
+            false
+        } catch {
+            tls.CertRejected { fault, .. } => fault == tls.CertError.NameMismatch
+            tls.BadServerName { .. } => false
+        }
+        assert other_rejected
+        let id = tls.ServerIdentity.from_pem(leaf.chain_pem.view_of(), leaf.key_pem.view_of(), ["*.example.test"])?
+        id.wipe()
+    }
+}
+
+test "wildcard leaves verify for random subdomains" (seed: u64) {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let now = std.sys.Clock.wall()
+        let validity = base_validity()
+        let ca = generate_ca("heme-proxy CA", validity)?
+        let leaf = leaf_for_pattern("*.wild.test", validity, ca.cert_der.view_of(), ca.key)?
+        let blocks = pem_blocks(leaf.chain_pem.view_of(), "CERTIFICATE")
+        let rng: std.rand.Rng = std.rand.seeded(seed)
+        let labels = ["api", "www", "cdn", "openrouter", "oauth2"]
+        for _ in 0..5 {
+            let a: str = labels[rng.below(5)].clone()
+            let host: str = "$a.wild.test"
+            let verified = verify_chain(host, ca.cert_der.view_of(), blocks[0].view_of(), now)?
+            assert verified.chain_len == 1
+        }
+    }
+}
+
+test "distinct_hosts keeps first-seen deduplicated patterns and skips star" {
+    let rules: Vec<Rule> = [
+        Rule { host: "openrouter.ai", methods: Vec.new(), paths: Vec.new(), require_tls: false },
+        Rule { host: "*.googleapis.com", methods: Vec.new(), paths: Vec.new(), require_tls: false },
+        Rule { host: "openrouter.ai", methods: Vec.new(), paths: Vec.new(), require_tls: false },
+        Rule { host: "*", methods: Vec.new(), paths: Vec.new(), require_tls: false },
+        Rule { host: "oauth2.googleapis.com", methods: Vec.new(), paths: Vec.new(), require_tls: false },
+    ]
+    let hosts: Vec<str> = distinct_hosts(rules)
+    assert hosts.len() == 3u64
+    assert hosts[0] == "openrouter.ai"
+    assert hosts[1] == "*.googleapis.com"
+    assert hosts[2] == "oauth2.googleapis.com"
+}
+
+test "build_identities produces a config for literal and wildcard patterns" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let validity = base_validity()
+        let ca = generate_ca("heme-proxy CA", validity)?
+        let loaded: LoadedCa = load_ca(ca.cert_pem, ca.key_pem)?
+        let rules: Vec<Rule> = [
+            Rule { host: "localhost", methods: Vec.new(), paths: Vec.new(), require_tls: false },
+            Rule { host: "*.googleapis.com", methods: Vec.new(), paths: Vec.new(), require_tls: false },
+        ]
+        let hosts: Vec<str> = distinct_hosts(rules)
+        let ids: Vec<tls.ServerIdentity> = build_identities(loaded, hosts, validity)?
+        assert ids.len() == 2u64
+        let cfg: tls.ServerConfig = tls.ServerConfig { identities: ids, alpn: ["http/1.1"] }
+        let srv: tls.TlsServer = tls.TlsServer.from_config(move cfg)?
+        defer tls.TlsServer.close(move srv)
+    }
+}
