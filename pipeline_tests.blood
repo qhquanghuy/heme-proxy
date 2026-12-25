@@ -1,0 +1,161 @@
+namespace heme_proxy;
+
+priv fn str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for x in xs { out.push(x.clone()) }
+    out
+}
+
+priv fn rule(host: str, methods: Vec<str>, paths: Vec<str>, require_tls: bool) -> Rule {
+    Rule {
+        host: host.clone(),
+        methods: methods.clone(),
+        paths: paths.clone(),
+        require_tls,
+    }
+}
+
+priv fn allow_config(warn: bool, rules: Vec<Rule>) -> AllowlistConfig {
+    AllowlistConfig { warn, rules: rules.clone() }
+}
+
+test "matching allowlist rule continues and records the rule index" {
+    let rules: Vec<Rule> = [
+        rule("openrouter.ai", str_vec(["POST"]), str_vec(["/api/v1/*"]), true),
+    ]
+    let cfg: AllowlistConfig = allow_config(false, rules)
+    let req: Req = Req.simple("openrouter.ai", "POST", "/api/v1/models", true)
+    let trace: AuditTrace = AuditTrace.empty()
+    let (out_req, outcome): (Req, Outcome) = run_request(cfg, move req, mut trace)
+    assert out_req.host == "openrouter.ai"
+    assert outcome is Outcome.Continue
+    assert trace.records.len() == 1u64
+    assert trace.records[0].name == "allowlist"
+    assert trace.records[0].action == "continue"
+    assert trace.records[0].annotations.len() == 1u64
+    assert trace.records[0].annotations[0].key == "rule"
+    assert trace.records[0].annotations[0].value == "0"
+}
+
+test "first matching rule wins" {
+    let rules: Vec<Rule> = [
+        rule("*.example.com", str_vec([]), str_vec([]), false),
+        rule("api.example.com", str_vec([]), str_vec([]), false),
+    ]
+    let cfg: AllowlistConfig = allow_config(false, rules)
+    let req: Req = Req.simple("api.example.com", "GET", "/x", true)
+    let trace: AuditTrace = AuditTrace.empty()
+    let (_, outcome): (Req, Outcome) = run_request(cfg, move req, mut trace)
+    assert outcome is Outcome.Continue
+    assert trace.records[0].annotations[0].value == "0"
+}
+
+test "default deny rejects unmatched requests with 403" {
+    let rules: Vec<Rule> = [
+        rule("openrouter.ai", str_vec([]), str_vec(["/api/v1/*"]), false),
+    ]
+    let cfg: AllowlistConfig = allow_config(false, rules)
+    let req: Req = Req.simple("openrouter.ai", "GET", "/api/v2/models", true)
+    let trace: AuditTrace = AuditTrace.empty()
+    let (_, outcome): (Req, Outcome) = run_request(cfg, move req, mut trace)
+    match outcome {
+        Outcome.Reject { status, reason } => {
+            assert status == 403u16
+            assert reason == "allowlist"
+        }
+        _ => assert false,
+    }
+    assert trace.records.len() == 1u64
+    assert trace.records[0].action == "reject"
+    assert trace.records[0].annotations[0].value == "no_match"
+}
+
+test "warn mode allows unmatched requests and records warn" {
+    let rules: Vec<Rule> = [
+        rule("openrouter.ai", str_vec([]), str_vec([]), false),
+    ]
+    let cfg: AllowlistConfig = allow_config(true, rules)
+    let req: Req = Req.simple("evil.test", "GET", "/x", true)
+    let trace: AuditTrace = AuditTrace.empty()
+    let (_, outcome): (Req, Outcome) = run_request(cfg, move req, mut trace)
+    assert outcome is Outcome.Continue
+    assert trace.records.len() == 1u64
+    assert trace.records[0].action == "warn"
+}
+
+test "unsafe paths reject with 400 before allowlist matching" {
+    let rules: Vec<Rule> = [
+        rule("*", str_vec([]), str_vec([]), false),
+    ]
+    let bad_paths: [str] = ["/api/../secret", "/./x", "/a/..;/x", "/a/..\\x"]
+    for p in bad_paths {
+        let cfg: AllowlistConfig = allow_config(false, rules)
+        let req: Req = Req.simple("openrouter.ai", "GET", p, true)
+        let trace: AuditTrace = AuditTrace.empty()
+        let (_, outcome): (Req, Outcome) = run_request(cfg, move req, mut trace)
+        match outcome {
+            Outcome.Reject { status, reason } => {
+                assert status == 400u16
+                assert reason == "bad_path"
+            }
+            _ => assert false,
+        }
+        assert trace.records.len() == 1u64
+        assert trace.records[0].name == "request"
+        assert trace.records[0].action == "reject"
+    }
+}
+
+test "rule tls requirement gates plain http requests" {
+    let rules: Vec<Rule> = [
+        rule("openrouter.ai", str_vec([]), str_vec([]), true),
+    ]
+    let cfg: AllowlistConfig = allow_config(false, rules)
+    let req: Req = Req.simple("openrouter.ai", "GET", "/x", false)
+    let trace: AuditTrace = AuditTrace.empty()
+    let (_, outcome): (Req, Outcome) = run_request(cfg, move req, mut trace)
+    assert outcome is Outcome.Reject { status: 403u16, reason: "allowlist" }
+    let req2: Req = Req.simple("openrouter.ai", "GET", "/x", true)
+    let trace2: AuditTrace = AuditTrace.empty()
+    let (_, outcome2): (Req, Outcome) = run_request(cfg, move req2, mut trace2)
+    assert outcome2 is Outcome.Continue
+}
+
+test "Req.simple fills empty headers, body, and query" {
+    let req: Req = Req.simple("example.com", "GET", "/p", true)
+    assert req.query == ""
+    assert req.headers.len() == 0u64
+    assert req.body.len() == 0u64
+    assert req.tls
+}
+
+test "pipeline laws over random hosts and paths" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let hosts: [str] = ["api.example.com", "example.com", "openrouter.ai", "evil.test", "x.googleapis.com"]
+    let paths: [str] = ["/api/v1/models", "/token", "/v1/a", "/health"]
+    for _ in 0..16 {
+        let host: str = hosts[rng.below(5u64)].clone()
+        let path: str = paths[rng.below(4u64)].clone()
+        let method: str = if rng.below(2u64) == 0u64 { "GET" } else { "POST" }
+        let rules: Vec<Rule> = [
+            rule("*.example.com", str_vec([]), str_vec(["/api/*"]), false),
+            rule("openrouter.ai", str_vec([]), str_vec([]), false),
+            rule("oauth2.googleapis.com", str_vec(["POST"]), str_vec(["/token"]), true),
+        ]
+        let matches: bool = match_rules(rules, host, method, path, true) is Option.Some { .. }
+        let cfg: AllowlistConfig = allow_config(false, rules)
+        let req: Req = Req.simple(host, method, path, true)
+        let trace: AuditTrace = AuditTrace.empty()
+        let (_, outcome): (Req, Outcome) = run_request(cfg, move req, mut trace)
+        if matches {
+            assert outcome is Outcome.Continue
+        } else if outcome is Outcome.Continue {
+            assert false
+        }
+        let warn_cfg: AllowlistConfig = allow_config(true, rules)
+        let req2: Req = Req.simple(host, method, path, true)
+        let trace2: AuditTrace = AuditTrace.empty()
+        let (_, warn_outcome): (Req, Outcome) = run_request(warn_cfg, move req2, mut trace2)
+        assert warn_outcome is Outcome.Continue
+    }
+}

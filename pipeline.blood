@@ -1,0 +1,126 @@
+namespace heme_proxy;
+
+@derive(std.Eq)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+pub struct Req {
+    pub host: str
+    pub method: str
+    pub path: str
+    pub query: str
+    pub tls: bool
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+}
+
+pub fn Req.simple(host: str, method: str, path: str, tls: bool) -> Req {
+    Req {
+        host: host.clone(),
+        method: method.clone(),
+        path: path.clone(),
+        query: "",
+        tls,
+        headers: Vec.new(),
+        body: Vec.new(),
+    }
+}
+
+@derive(std.Eq)
+pub enum Outcome {
+    Continue,
+    Stub { status: u16, content_type: str, body: str },
+    Reject { status: u16, reason: str },
+}
+
+@derive(std.Eq)
+pub struct Annotation {
+    pub key: str
+    pub value: str
+}
+
+@derive(std.Eq)
+pub struct TransformRecord {
+    pub name: str
+    pub action: str
+    pub annotations: Vec<Annotation>
+}
+
+@derive(std.Eq)
+pub struct AuditTrace {
+    pub records: Vec<TransformRecord>
+}
+
+pub fn AuditTrace.empty() -> AuditTrace {
+    AuditTrace { records: Vec.new() }
+}
+
+pub fn AuditTrace.record(
+    mut t: AuditTrace,
+    name: str,
+    action: str,
+    move annotations: Vec<Annotation>,
+) {
+    t.records.push(TransformRecord {
+        name: name.clone(),
+        action: action.clone(),
+        annotations,
+    })
+}
+
+/// Plugin contract kept stable for a future out-of-process transform bridge.
+pub service Transform {
+    fn name() -> str;
+    fn apply(mut req: Req, mut trace: AuditTrace) -> Outcome;
+}
+
+/// First matching allowlist rule continues; default-deny rejects or warns when configured.
+pub fn allowlist_transform(cfg: AllowlistConfig, req: Req, mut trace: AuditTrace) -> Outcome {
+    match match_rules(cfg.rules, req.host, req.method, req.path, req.tls) {
+        Option.Some(i) => {
+            let annotations: Vec<Annotation> = [
+                Annotation { key: "rule", value: "${i}" },
+            ]
+            trace.record("allowlist", "continue", move annotations)
+            Outcome.Continue
+        }
+        Option.None => {
+            if cfg.warn {
+                let annotations: Vec<Annotation> = [
+                    Annotation { key: "reason", value: "no_match" },
+                ]
+                trace.record("allowlist", "warn", move annotations)
+                Outcome.Continue
+            } else {
+                let annotations: Vec<Annotation> = [
+                    Annotation { key: "reason", value: "no_match" },
+                ]
+                trace.record("allowlist", "reject", move annotations)
+                Outcome.Reject { status: 403u16, reason: "allowlist" }
+            }
+        }
+    }
+}
+
+/// Pure request pipeline: precheck path, then run transforms in configured order.
+pub fn run_request(
+    allowlist_cfg: AllowlistConfig,
+    move req: Req,
+    mut trace: AuditTrace,
+) -> (Req, Outcome) {
+    if unsafe_path(req.path) {
+        let annotations: Vec<Annotation> = [
+            Annotation { key: "reason", value: "bad_path" },
+        ]
+        trace.record("request", "reject", move annotations)
+        return (req, Outcome.Reject { status: 400u16, reason: "bad_path" })
+    }
+    let outcome: Outcome = allowlist_transform(allowlist_cfg, req, mut trace)
+    match outcome {
+        Outcome.Continue => (req, Outcome.Continue),
+        Outcome.Stub { status, content_type, body } => (req, Outcome.Stub { status, content_type, body }),
+        Outcome.Reject { status, reason } => (req, Outcome.Reject { status, reason }),
+    }
+}
