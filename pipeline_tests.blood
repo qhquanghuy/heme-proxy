@@ -24,9 +24,10 @@ priv fn run_plain(
     move req: Req,
     mut trace: AuditTrace,
 ) -> (Req, Outcome) {
+    let gcp: Vec<GcpAuthConfig> = Vec.new()
     let swaps: Vec<SecretSwap> = Vec.new()
     let unavailable: Vec<str> = Vec.new()
-    run_request(cfg, swaps, unavailable, move req, mut trace)
+    run_request(cfg, gcp, Option.None, swaps, unavailable, move req, mut trace)
 }
 
 test "matching allowlist rule continues and records the rule index" {

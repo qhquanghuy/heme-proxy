@@ -27,3 +27,12 @@
   `[[allowlist.rules]] host = "*.amazonaws.com"` to the example.
 - `toml` exposes no whole-document schema check, so `config.blood` checks allowed keys
   per table explicitly and maps `toml.Error` / IO errors to `ConfigError`.
+
+## §6 GCP auth
+
+- P1 stubs every `POST /token` on `oauth2.googleapis.com`, including ID-token
+  JWT-bearer grant requests; iron-proxy only stubs the ADC access-token flow.
+- The token form includes `scope=<space-joined scopes>` when scopes are configured, in
+  addition to `grant_type`, `client_id`, `client_secret`, and `refresh_token`.
+- Metadata token endpoints still pass through the allowlist first, so a box that uses
+  `metadata.google.internal` must allowlist that host explicitly.

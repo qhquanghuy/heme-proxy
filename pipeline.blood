@@ -104,9 +104,11 @@ pub fn allowlist_transform(cfg: AllowlistConfig, req: Req, mut trace: AuditTrace
     }
 }
 
-/// Pure request pipeline: precheck path, allowlist, then pre-resolved secrets.
+/// Pure request pipeline: precheck path, allowlist, gcp_auth, then pre-resolved secrets.
 pub fn run_request(
     allowlist_cfg: AllowlistConfig,
+    gcp_cfg: Vec<GcpAuthConfig>,
+    gcp_token: Option<str>,
     swaps: Vec<SecretSwap>,
     unavailable: Vec<str>,
     move req: Req,
@@ -122,6 +124,35 @@ pub fn run_request(
     let allow_outcome: Outcome = allowlist_transform(allowlist_cfg, req, mut trace)
     if allow_outcome is Outcome.Reject { .. } {
         return (req, allow_outcome)
+    }
+    match gcp_stub_outcome(req) {
+        Option.Some(stub) => {
+            let annotations: Vec<Annotation> = [
+                Annotation { key: "stubbed", value: "oauth2_token_endpoint" },
+            ]
+            trace.record("gcp_auth", "stub", move annotations)
+            return (req, stub)
+        }
+        Option.None => {}
+    }
+    if gcp_match_index(gcp_cfg, req.host, req.method, req.path, req.tls) is Option.Some(_) {
+        match gcp_token {
+            Option.Some(token) => {
+                let updated: Vec<Header> = gcp_bearer_headers(req.headers, token)
+                req.headers = updated
+                let annotations: Vec<Annotation> = [
+                    Annotation { key: "action", value: "bearer" },
+                ]
+                trace.record("gcp_auth", "continue", move annotations)
+            }
+            Option.None => {
+                let annotations: Vec<Annotation> = [
+                    Annotation { key: "reason", value: "token_unavailable" },
+                ]
+                trace.record("gcp_auth", "reject", move annotations)
+                return (req, Outcome.Reject { status: 500u16, reason: "token_unavailable" })
+            }
+        }
     }
     if unavailable.len() > 0u64 {
         let annotations: Vec<Annotation> = [

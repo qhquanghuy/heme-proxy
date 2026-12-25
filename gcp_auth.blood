@@ -1,0 +1,218 @@
+namespace heme_proxy;
+
+pub const GCP_STUB_BODY: str = "{\"access_token\":\"iron-proxy-stub-token\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"
+pub const GCP_TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+pub const GCP_METADATA_PREFIX: str = "/computeMetadata/v1/instance/service-accounts/"
+
+@derive(std.Json)
+pub struct AdcFile {
+    @std.Json(rename: "type") pub kind: str = "",
+    pub client_id: str = "",
+    pub client_secret: str = "",
+    pub refresh_token: str = "",
+}
+
+@derive(std.Json)
+pub struct TokenResponse {
+    pub access_token: str = "",
+    pub expires_in: u64 = 0u64,
+    pub token_type: str = "",
+}
+
+@derive(std.Eq)
+pub struct GcpTokenItem {
+    pub adc_path: str,
+    pub has_token: bool,
+    pub access_token: str,
+    pub expires_at_ns: u64,
+}
+
+@derive(std.Eq)
+pub struct GcpTokenCache {
+    pub items: Vec<GcpTokenItem>,
+}
+
+pub fn GcpTokenCache.new() -> GcpTokenCache {
+    GcpTokenCache { items: Vec.new() }
+}
+
+/// Whether the request targets a GCP OAuth token endpoint that must be answered locally.
+pub fn is_gcp_token_endpoint(host: str, path: str) -> bool {
+    let h: str = std.text.lower(host)
+    if h == "oauth2.googleapis.com" && path == "/token" {
+        return true
+    }
+    if h == "metadata.google.internal" || h == "169.254.169.254" {
+        return std.text.starts_with(path, GCP_METADATA_PREFIX) && std.text.ends_with(path, "/token")
+    }
+    false
+}
+
+/// Stub response for GCP token endpoints; wins over mint rules.
+pub fn gcp_stub_outcome(req: Req) -> Option<Outcome> {
+    if !is_gcp_token_endpoint(req.host, req.path) {
+        return Option.None
+    }
+    Option.Some(Outcome.Stub {
+        status: 200u16,
+        content_type: "application/json",
+        body: GCP_STUB_BODY.clone(),
+    })
+}
+
+/// Index of the first gcp_auth entry with a rule matching the request.
+pub fn gcp_match_index(
+    cfg: Vec<GcpAuthConfig>,
+    host: str,
+    method: str,
+    path: str,
+    tls: bool,
+) -> Option<u64> {
+    for i in 0..cfg.len() {
+        for r in 0..cfg[i].rules.len() {
+            if match_rule(cfg[i].rules[r], host, method, path, tls) {
+                return Option.Some(i)
+            }
+        }
+    }
+    Option.None
+}
+
+/// Replaces any existing Authorization header with `Bearer <token>`, adding it if absent.
+pub fn gcp_bearer_headers(headers: Vec<Header>, token: str) -> Vec<Header> {
+    let out: Vec<Header> = Vec.new()
+    let value: str = "Bearer $token"
+    for i in 0..headers.len() {
+        if std.text.lower(headers[i].name) == "authorization" {
+            continue
+        }
+        out.push(Header {
+            name: headers[i].name.clone(),
+            value: headers[i].value.clone(),
+        })
+    }
+    out.push(Header { name: "Authorization", value })
+    out
+}
+
+priv fn push_form_pair(mut out: str, key: str, value: str) {
+    if out.len() > 0u64 {
+        out.push("&")
+    }
+    out.push(key)
+    out.push("=")
+    std.url.encode_form(mut out, value)
+}
+
+/// Form body for the refresh-token grant; scope is included when scopes are configured.
+pub fn token_form_body(adc: AdcFile, scopes: Vec<str>) -> str {
+    let out: str = ""
+    push_form_pair(mut out, "grant_type", "refresh_token")
+    push_form_pair(mut out, "client_id", adc.client_id)
+    push_form_pair(mut out, "client_secret", adc.client_secret)
+    push_form_pair(mut out, "refresh_token", adc.refresh_token)
+    if scopes.len() > 0u64 {
+        let joined: str = std.text.join(scopes, " ")
+        push_form_pair(mut out, "scope", joined)
+    }
+    out
+}
+
+/// Mints a real GCP access token from the ADC file; caches until `expires_in - 60s`.
+pub fn mint_access_token(
+    mut cache: GcpTokenCache,
+    gc: GcpAuthConfig,
+) -> Option<str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let found: Option<u64> = Option.None
+    for i in 0..cache.items.len() {
+        if cache.items[i].adc_path == gc.adc_path {
+            found = Option.Some(i)
+            break
+        }
+    }
+    let slot: u64 = match found {
+        Option.Some(i) => {
+            if cache.items[i].has_token && now_ns < cache.items[i].expires_at_ns {
+                return Option.Some(cache.items[i].access_token.clone())
+            }
+            i
+        }
+        Option.None => {
+            cache.items.push(GcpTokenItem {
+                adc_path: gc.adc_path.clone(),
+                has_token: false,
+                access_token: "",
+                expires_at_ns: 0u64,
+            })
+            cache.items.len() - 1u64
+        }
+    }
+    let adc_text: str = try {
+        std.sys.Fs.read_text(gc.adc_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return Option.None,
+    }
+    let adc: AdcFile = try {
+        std.json.decode<AdcFile>(adc_text)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    if adc.kind != "authorized_user" {
+        return Option.None
+    }
+    if adc.client_id.len() == 0u64 || adc.client_secret.len() == 0u64 || adc.refresh_token.len() == 0u64 {
+        return Option.None
+    }
+    let form: str = token_form_body(adc, gc.scopes)
+    let request: http.ClientRequest = try {
+        http.ClientRequest.new(http.Method.Post, GCP_TOKEN_URL)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_text_body(form)
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken => return Option.None,
+        http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } => return Option.None,
+    }
+    let response: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return Option.None,
+    }
+    if !response.is_ok() {
+        return Option.None
+    }
+    let response_text: str = try {
+        response.text()?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return Option.None,
+    }
+    let decoded: TokenResponse = try {
+        std.json.decode<TokenResponse>(response_text)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    if decoded.access_token.len() == 0u64 || decoded.expires_in == 0u64 {
+        return Option.None
+    }
+    let after_ns: u64 = std.sys.Clock.now()
+    let lifetime_s: u64 = if decoded.expires_in > 60u64 { decoded.expires_in - 60u64 } else { 0u64 }
+    cache.items[slot].has_token = true
+    cache.items[slot].access_token = decoded.access_token.clone()
+    cache.items[slot].expires_at_ns = after_ns.saturating_add(lifetime_s.saturating_mul(1_000_000_000u64))
+    Option.Some(cache.items[slot].access_token.clone())
+}
+
+/// Resolves and mints the token for the first matching gcp_auth entry, if any.
+pub fn prepare_gcp_token(
+    mut cache: GcpTokenCache,
+    cfg: Vec<GcpAuthConfig>,
+    host: str,
+    method: str,
+    path: str,
+    tls: bool,
+) -> Option<str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    match gcp_match_index(cfg, host, method, path, tls) {
+        Option.Some(i) => mint_access_token(mut cache, cfg[i]),
+        Option.None => Option.None,
+    }
+}
