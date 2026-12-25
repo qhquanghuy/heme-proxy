@@ -104,9 +104,11 @@ pub fn allowlist_transform(cfg: AllowlistConfig, req: Req, mut trace: AuditTrace
     }
 }
 
-/// Pure request pipeline: precheck path, then run transforms in configured order.
+/// Pure request pipeline: precheck path, allowlist, then pre-resolved secrets.
 pub fn run_request(
     allowlist_cfg: AllowlistConfig,
+    swaps: Vec<SecretSwap>,
+    unavailable: Vec<str>,
     move req: Req,
     mut trace: AuditTrace,
 ) -> (Req, Outcome) {
@@ -117,10 +119,16 @@ pub fn run_request(
         trace.record("request", "reject", move annotations)
         return (req, Outcome.Reject { status: 400u16, reason: "bad_path" })
     }
-    let outcome: Outcome = allowlist_transform(allowlist_cfg, req, mut trace)
-    match outcome {
-        Outcome.Continue => (req, Outcome.Continue),
-        Outcome.Stub { status, content_type, body } => (req, Outcome.Stub { status, content_type, body }),
-        Outcome.Reject { status, reason } => (req, Outcome.Reject { status, reason }),
+    let allow_outcome: Outcome = allowlist_transform(allowlist_cfg, req, mut trace)
+    if allow_outcome is Outcome.Reject { .. } {
+        return (req, allow_outcome)
     }
+    if unavailable.len() > 0u64 {
+        let annotations: Vec<Annotation> = [
+            Annotation { key: "reason", value: "secret_unavailable" },
+        ]
+        trace.record("secrets", "reject", move annotations)
+        return (req, Outcome.Reject { status: 500u16, reason: "secret_unavailable" })
+    }
+    secrets_transform(swaps, move req, mut trace)
 }

@@ -19,6 +19,16 @@ priv fn allow_config(warn: bool, rules: Vec<Rule>) -> AllowlistConfig {
     AllowlistConfig { warn, rules: rules.clone() }
 }
 
+priv fn run_plain(
+    cfg: AllowlistConfig,
+    move req: Req,
+    mut trace: AuditTrace,
+) -> (Req, Outcome) {
+    let swaps: Vec<SecretSwap> = Vec.new()
+    let unavailable: Vec<str> = Vec.new()
+    run_request(cfg, swaps, unavailable, move req, mut trace)
+}
+
 test "matching allowlist rule continues and records the rule index" {
     let rules: Vec<Rule> = [
         rule("openrouter.ai", str_vec(["POST"]), str_vec(["/api/v1/*"]), true),
@@ -26,7 +36,7 @@ test "matching allowlist rule continues and records the rule index" {
     let cfg: AllowlistConfig = allow_config(false, rules)
     let req: Req = Req.simple("openrouter.ai", "POST", "/api/v1/models", true)
     let trace: AuditTrace = AuditTrace.empty()
-    let (out_req, outcome): (Req, Outcome) = run_request(cfg, move req, mut trace)
+    let (out_req, outcome): (Req, Outcome) = run_plain(cfg, move req, mut trace)
     assert out_req.host == "openrouter.ai"
     assert outcome is Outcome.Continue
     assert trace.records.len() == 1u64
@@ -45,7 +55,7 @@ test "first matching rule wins" {
     let cfg: AllowlistConfig = allow_config(false, rules)
     let req: Req = Req.simple("api.example.com", "GET", "/x", true)
     let trace: AuditTrace = AuditTrace.empty()
-    let (_, outcome): (Req, Outcome) = run_request(cfg, move req, mut trace)
+    let (_, outcome): (Req, Outcome) = run_plain(cfg, move req, mut trace)
     assert outcome is Outcome.Continue
     assert trace.records[0].annotations[0].value == "0"
 }
@@ -57,7 +67,7 @@ test "default deny rejects unmatched requests with 403" {
     let cfg: AllowlistConfig = allow_config(false, rules)
     let req: Req = Req.simple("openrouter.ai", "GET", "/api/v2/models", true)
     let trace: AuditTrace = AuditTrace.empty()
-    let (_, outcome): (Req, Outcome) = run_request(cfg, move req, mut trace)
+    let (_, outcome): (Req, Outcome) = run_plain(cfg, move req, mut trace)
     match outcome {
         Outcome.Reject { status, reason } => {
             assert status == 403u16
@@ -77,7 +87,7 @@ test "warn mode allows unmatched requests and records warn" {
     let cfg: AllowlistConfig = allow_config(true, rules)
     let req: Req = Req.simple("evil.test", "GET", "/x", true)
     let trace: AuditTrace = AuditTrace.empty()
-    let (_, outcome): (Req, Outcome) = run_request(cfg, move req, mut trace)
+    let (_, outcome): (Req, Outcome) = run_plain(cfg, move req, mut trace)
     assert outcome is Outcome.Continue
     assert trace.records.len() == 1u64
     assert trace.records[0].action == "warn"
@@ -92,7 +102,7 @@ test "unsafe paths reject with 400 before allowlist matching" {
         let cfg: AllowlistConfig = allow_config(false, rules)
         let req: Req = Req.simple("openrouter.ai", "GET", p, true)
         let trace: AuditTrace = AuditTrace.empty()
-        let (_, outcome): (Req, Outcome) = run_request(cfg, move req, mut trace)
+        let (_, outcome): (Req, Outcome) = run_plain(cfg, move req, mut trace)
         match outcome {
             Outcome.Reject { status, reason } => {
                 assert status == 400u16
@@ -113,11 +123,11 @@ test "rule tls requirement gates plain http requests" {
     let cfg: AllowlistConfig = allow_config(false, rules)
     let req: Req = Req.simple("openrouter.ai", "GET", "/x", false)
     let trace: AuditTrace = AuditTrace.empty()
-    let (_, outcome): (Req, Outcome) = run_request(cfg, move req, mut trace)
+    let (_, outcome): (Req, Outcome) = run_plain(cfg, move req, mut trace)
     assert outcome is Outcome.Reject { status: 403u16, reason: "allowlist" }
     let req2: Req = Req.simple("openrouter.ai", "GET", "/x", true)
     let trace2: AuditTrace = AuditTrace.empty()
-    let (_, outcome2): (Req, Outcome) = run_request(cfg, move req2, mut trace2)
+    let (_, outcome2): (Req, Outcome) = run_plain(cfg, move req2, mut trace2)
     assert outcome2 is Outcome.Continue
 }
 
@@ -146,7 +156,7 @@ test "pipeline laws over random hosts and paths" (seed: u64) {
         let cfg: AllowlistConfig = allow_config(false, rules)
         let req: Req = Req.simple(host, method, path, true)
         let trace: AuditTrace = AuditTrace.empty()
-        let (_, outcome): (Req, Outcome) = run_request(cfg, move req, mut trace)
+        let (_, outcome): (Req, Outcome) = run_plain(cfg, move req, mut trace)
         if matches {
             assert outcome is Outcome.Continue
         } else if outcome is Outcome.Continue {
@@ -155,7 +165,7 @@ test "pipeline laws over random hosts and paths" (seed: u64) {
         let warn_cfg: AllowlistConfig = allow_config(true, rules)
         let req2: Req = Req.simple(host, method, path, true)
         let trace2: AuditTrace = AuditTrace.empty()
-        let (_, warn_outcome): (Req, Outcome) = run_request(warn_cfg, move req2, mut trace2)
+        let (_, warn_outcome): (Req, Outcome) = run_plain(warn_cfg, move req2, mut trace2)
         assert warn_outcome is Outcome.Continue
     }
 }
