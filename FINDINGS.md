@@ -62,15 +62,48 @@
   audit host and upstream target come from the Host header, and TLS default-deny still
   comes from identity-name matching. A host can therefore appear in audit with a
   different TLS identity only if it separately passes the allowlist.
-- Upstream uses `ClientFetch` with `allow_http: true` (plain HTTP listener support) and
-  `allow_private_ips: true`; the proxy's own resolved-IP deny-CIDR check is the policy
-  gate. `ClientFetch` still rejects cleartext/private addresses on its own otherwise;
-  note this differs from the plan's "allow_private_ips only in the TEST layer".
+- Upstream uses `http.PipeLane.Live` with `ClientReactorConfig` (`allow_http: true`,
+  `allow_private_ips: true`) for streaming responses; the policy gate is now
+  `VettedHostLookup`, a custom `http.HostLookup` that resolves through `std.sys.Dns`,
+  normalizes IPv4-mapped/translated IPv6 to IPv4, and rejects denied addresses at dial
+  time. The dialer dials exactly those vetted literals while keeping the original Host
+  header and TLS SNI/verify name, closing the DNS-rebinding TOCTOU. The earlier
+  `build_upstream_request` resolution remains only for 403 classification; security does
+  not rely on it. `allow_private_ips: true` is still required to permit explicitly
+  allowlisted loopback/private test upstreams.
 - Added optional `tls.upstream_ca` PEM path appended to host TLS roots via
   `ExtraTlsRoots`; `std.sys.TlsRoots.Live` ignores env CA files, and the smoke test's
   local HTTPS echo needs a custom upstream CA. Empty value keeps system roots only.
-- P1 upstream responses are buffered (bounded by `proxy.max_request_body_bytes`); SSE
-  streaming passthrough remains for the streaming milestone.
+- Upstream responses stream through `Outcome.Pipe` / `PipeLane.Live` (chunked/SSE chunks
+  are forwarded before completion), with `ClientRequest.timeout.idle_ms` bounded by
+  `upstream_response_header_timeout_ms` instead of `0`. Upstream headers/status audit is
+  emitted from `Exchange.on_send`; client disconnects before headers are logged as 499.
+  Request bodies are still buffered by `BoundServer`'s `BodyPlan.Buffer` (bounded by
+  `proxy.max_request_body_bytes`), so very large request-body streaming remains a P4
+  limitation.
+- Pipeline now runs pure `preflight_request` (unsafe path, allowlist, GCP stub) before
+  credential prep; only `Continue` requests touch caches. Secret and GCP caches use
+  separate mutexes, and GCP minting releases the cache mutex during ADC reads and the
+  token HTTP request (concurrent misses may mint duplicate tokens; no stampede lock yet).
+- `upstream_deny_cidrs` must be non-empty in config; CIDR syntax is validated.
+  `169.254.169.254/32` and `fd00:ec2::254/128` are always denied in addition to config.
+- Leaf validity is floored at 825 days (`effective_leaf_hours`) so long-running proxies do
+  not serve expired MITM leaves; wildcard leaves include both `*.domain` and the apex
+  `domain` as SANs and SNI names. `ca.key` is written atomically with mode 0600; CA key
+  material and cached secret/token values are zeroized on drop/handoff. Secret files are
+  still CRLF-trimmed to match pragmatic text-secret files (not byte-exact like
+  iron-proxy).
+- Listener tasks report exit codes through a channel; main polls signal + exit channel,
+  cancels remaining tasks when any listener exits early, and returns non-zero (e.g. a
+  failed HTTPS bind no longer leaves a degraded proxy running).
+- Metrics connection reads use a 2 s poll deadline so a stalled scrape cannot block
+  `/metrics` indefinitely. Invalid IPv6 listen addresses are rejected during config
+  validation (matching the IPv4-only listener). `ExtraTlsRoots` converts the system DER
+  branch to PEM before appending the extra CA (ca_only/denied flags are not preserved on
+  that latent branch).
+- Smoke now probes readiness through the proxy HTTPS port, verifies streaming chunks
+  arrive early, require-missing 403, enforce-mode 403, plain-HTTP `require_tls` gating,
+  listener bind failure exit, and mode 0600 on `ca.key`.
 - Allowlist warn mode records transform action `warn`; the top-level audit `action`
   becomes `warn` while continuing to upstream.
 - Metrics listener is a small blocking plain-HTTP loop; counters are

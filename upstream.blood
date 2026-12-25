@@ -11,6 +11,42 @@ pub struct UpstreamError {
     pub reason: str
 }
 
+/// Metadata endpoints that are denied even if the configured deny list omits them.
+pub const MANDATORY_DENY_CIDRS: [str; 2] = ["169.254.169.254/32", "fd00:ec2::254/128"]
+
+/// Parses an IP literal, collapsing IPv4-mapped / IPv4-translated IPv6 forms to V4 so IPv4 deny
+/// CIDRs also cover them.
+pub fn parse_ip_normalized(text: str) -> Option<std.sys.IpAddr> {
+    let ip: std.sys.IpAddr = try {
+        std.sys.IpAddr.parse(text)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    match ip {
+        .V4(a) => Option.Some(std.sys.IpAddr.V4(a)),
+        .V6(v) => {
+            let b: [u8; 16] = v.octets()
+            let mapped: bool = b[0] == 0u8 && b[1] == 0u8 && b[2] == 0u8 && b[3] == 0u8
+                && b[4] == 0u8 && b[5] == 0u8 && b[6] == 0u8 && b[7] == 0u8
+                && ((b[8] == 0u8 && b[9] == 0u8 && b[10] == 0xffu8 && b[11] == 0xffu8)
+                    || (b[8] == 0xffu8 && b[9] == 0xffu8 && b[10] == 0u8 && b[11] == 0u8))
+            if mapped {
+                Option.Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([b[12], b[13], b[14], b[15]])))
+            } else {
+                Option.Some(std.sys.IpAddr.V6(v))
+            }
+        }
+    }
+}
+
+/// Canonical text of `text` after [[parse_ip_normalized]], or `None` if not an IP literal.
+pub fn normalize_ip_text(text: str) -> Option<str> {
+    match parse_ip_normalized(text) {
+        Option.Some(ip) => Option.Some(std.sys.IpAddr.text(ip)),
+        Option.None => Option.None,
+    }
+}
+
 /// Whether `ip_text` lies inside `cidr` (IPv4 or IPv6). Malformed inputs return false.
 pub fn cidr_contains(cidr: str, ip_text: str) -> bool {
     let pair: std.text.Pair = try {
@@ -24,11 +60,7 @@ pub fn cidr_contains(cidr: str, ip_text: str) -> bool {
         std.Malformed { .. } => return false,
         std.Overflow { .. } => return false,
     }
-    let ip: std.sys.IpAddr = try {
-        std.sys.IpAddr.parse(ip_text)?
-    } catch {
-        std.Malformed { .. } => return false,
-    }
+    let Option.Some(ip) = parse_ip_normalized(ip_text) else { return false }
     let net: std.sys.IpAddr = try {
         std.sys.IpAddr.parse(pair.before)?
     } catch {
@@ -68,13 +100,46 @@ pub fn cidr_contains(cidr: str, ip_text: str) -> bool {
     }
 }
 
-/// True when every resolved address is outside all deny CIDRs and the list is non-empty.
+/// Whether `cidr` is a parsable IPv4 or IPv6 CIDR with a valid prefix length.
+pub fn valid_cidr(cidr: str) -> bool {
+    let pair: std.text.Pair = try {
+        std.text.split_once(cidr, "/")?
+    } catch {
+        NotFound {} => return false,
+    }
+    let prefix_v: u64 = try {
+        std.num.parse_u64(pair.after)?
+    } catch {
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false,
+    }
+    let net: std.sys.IpAddr = try {
+        std.sys.IpAddr.parse(pair.before)?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    match net {
+        .V4(_) => prefix_v <= 32u64,
+        .V6(_) => prefix_v <= 128u64,
+    }
+}
+
+/// True when the address is outside the configured deny CIDRs and the mandatory metadata deny list.
+pub fn addr_allowed(addr: str, deny_cidrs: Vec<str>) -> bool {
+    for j in 0..deny_cidrs.len() {
+        if cidr_contains(deny_cidrs[j], addr) { return false }
+    }
+    for j in 0..MANDATORY_DENY_CIDRS.len() {
+        if cidr_contains(MANDATORY_DENY_CIDRS[j], addr) { return false }
+    }
+    true
+}
+
+/// True when every resolved address is outside all deny CIDRs and the deny list is non-empty.
 pub fn addrs_allowed(addrs: Vec<str>, deny_cidrs: Vec<str>) -> bool {
-    if addrs.len() == 0u64 { return false }
+    if addrs.len() == 0u64 || deny_cidrs.len() == 0u64 { return false }
     for i in 0..addrs.len() {
-        for j in 0..deny_cidrs.len() {
-            if cidr_contains(deny_cidrs[j], addrs[i]) { return false }
-        }
+        if !addr_allowed(addrs[i], deny_cidrs) { return false }
     }
     true
 }
@@ -120,7 +185,7 @@ pub fn strip_hop_by_hop(headers: Vec<Header>) -> Vec<Header> {
 
 priv fn host_is_ip(host: str) -> bool {
     try {
-        let _ = std.sys.IpAddr.parse(host)?
+        let _ = std.sys.IpAddr.parse(unbracket_host(host))?
         true
     } catch {
         std.Malformed { .. } => false,
@@ -128,13 +193,14 @@ priv fn host_is_ip(host: str) -> bool {
 }
 
 priv fn resolve_for_check(host: str) -> Vec<str> needs { std.sys.Dns } fails { UpstreamError } {
-    if host_is_ip(host) {
+    let bare: str = unbracket_host(host)
+    if host_is_ip(bare) {
         let out: Vec<str> = Vec.new()
-        out.push(host.clone())
+        out.push(bare)
         return out
     }
     try {
-        std.sys.Dns.resolve(host)?
+        std.sys.Dns.resolve(bare)?
     } catch {
         std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. }
         | std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. }
@@ -159,12 +225,12 @@ priv fn method_from_str(method: str) -> Option<http.Method> {
     }
 }
 
-/// P1 buffered upstream client: resolves and deny-checks the target, forwards the request, and
-/// returns the decoded response. Hop-by-hop headers are stripped in both directions.
-pub fn forward_request(
+/// Builds a validated upstream request: body cap, resolved-IP deny check, method/header validation,
+/// and per-phase timeouts (headers and body idle both bounded by the configured header timeout).
+pub fn build_upstream_request(
     req: Req,
     proxy: ProxyConfig,
-) -> UpstreamResponse needs { http.Client, std.sys.Dns } fails { UpstreamError } {
+) -> http.ClientRequest needs { std.sys.Dns } fails { UpstreamError } {
     if req.body.len() > proxy.max_request_body_bytes {
         fail UpstreamError { status: 413u16, reason: "body_too_large" }
     }
@@ -206,13 +272,23 @@ pub fn forward_request(
             connect_ms: 10_000u64,
             headers_ms: proxy.upstream_response_header_timeout_ms,
             total_ms: 0u64,
-            idle_ms: 0u64,
+            idle_ms: proxy.upstream_response_header_timeout_ms,
         })
         .with_max_response_bytes(proxy.max_request_body_bytes)
     creq.headers = client_headers
     if req.body.len() > 0u64 {
         creq.body = http.ClientBody.Bytes { data: req.body.clone() }
     }
+    creq
+}
+
+/// Buffered upstream client used by tests and non-streaming callers: builds the validated request,
+/// executes it, and returns the decoded response. Hop-by-hop headers are stripped in both directions.
+priv fn forward_request(
+    req: Req,
+    proxy: ProxyConfig,
+) -> UpstreamResponse needs { http.Client, std.sys.Dns } fails { UpstreamError } {
+    let creq: http.ClientRequest = build_upstream_request(req, proxy)?
     let resp: http.ClientResponse = try {
         http.Client.execute(creq)?
     } catch {
@@ -242,6 +318,47 @@ pub fn forward_request(
     UpstreamResponse { status: resp.status, headers: out_headers, body: resp.body.clone() }
 }
 
+priv fn unbracket_host(host: str) -> str {
+    if host.len() > 2u64 && host.byte(0) == 91u8 && host.byte(host.len() - 1u64) == 93u8 {
+        return host[1u64..host.len() - 1u64].clone()
+    }
+    host.clone()
+}
+
+/// Resolves through `std.sys.Dns`, normalizes mapped IPv6, and rejects denied addresses before
+/// returning them. Upstream dialers dial exactly these returned literals while keeping the original
+/// hostname for the Host header and TLS verification, so the deny check and dial use one answer.
+pub layer VettedHostLookup(deny_cidrs: Vec<str>): http.HostLookup needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let bare: str = unbracket_host(host)
+        let raw: Vec<str> = if parse_ip_normalized(bare) is Option.Some { value: _ } {
+            let one: Vec<str> = []
+            one.push(bare.clone())
+            one
+        } else {
+            try {
+                std.sys.Dns.resolve(bare)?
+            } catch {
+                _ => fail http.FetchError.NoAddress { host: host.clone() },
+            }
+        }
+        let vetted: Vec<str> = []
+        for i in 0..raw.len() {
+            let Option.Some(norm) = normalize_ip_text(raw[i]) else {
+                fail http.FetchError.BadAddress { addr: raw[i].clone() }
+            }
+            if !addr_allowed(norm, deny_cidrs) {
+                fail http.FetchError.PrivateAddress { host: host.clone(), addr: raw[i].clone() }
+            }
+            vetted.push(norm)
+        }
+        if vetted.len() == 0u64 {
+            fail http.FetchError.NoAddress { host: host.clone() }
+        }
+        vetted
+    }
+}
+
 /// Optional extra upstream trust PEM appended to host roots (for local/private upstream CAs).
 pub layer ExtraTlsRoots(extra_ca: str): std.sys.TlsRoots needs { std.sys.TlsRoots, std.sys.Fs } {
     fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
@@ -253,8 +370,12 @@ pub layer ExtraTlsRoots(extra_ca: str): std.sys.TlsRoots needs { std.sys.TlsRoot
                 bytes.push_bytes(extra.view_of())
                 .Pem { bytes }
             }
-            .Der { .. } => {
+            .Der { certs, .. } => {
                 let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                for i in 0..certs.len() {
+                    let pem: Vec<u8> = tls.cert_pem(certs[i].view_of())
+                    out.push_bytes(pem.view_of())
+                }
                 out.push_bytes(extra.view_of())
                 .Pem { bytes: out }
             }

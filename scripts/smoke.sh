@@ -17,10 +17,13 @@ fi
 d=$(mktemp -d "${TMPDIR:-/tmp}/heme-proxy-smoke.XXXXXX")
 echo_pid=""
 proxy_pid=""
+enforce_pid=""
 cleanup() {
   [[ -n "$proxy_pid" ]] && kill -TERM "$proxy_pid" 2>/dev/null || true
+  [[ -n "$enforce_pid" ]] && kill -TERM "$enforce_pid" 2>/dev/null || true
   [[ -n "$echo_pid" ]] && kill "$echo_pid" 2>/dev/null || true
   wait "$proxy_pid" 2>/dev/null || true
+  wait "$enforce_pid" 2>/dev/null || true
   wait "$echo_pid" 2>/dev/null || true
   rm -rf "$d"
 }
@@ -34,6 +37,8 @@ dummy='smoke-dummy-openrouter-key'
 real='smoke-real-openrouter-key'
 
 "$proxy" generate-ca --outdir "$d/ca" >/dev/null
+[[ $(stat -c '%a' "$d/ca/ca.key") == "600" ]]
+echo "ok   CA key is written with mode 0600"
 
 openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
   -keyout "$d/server.key" -out "$d/server.csr" -subj "/CN=localhost" >/dev/null 2>&1
@@ -45,13 +50,25 @@ printf '%s' "$real" >"$d/real-openrouter"
 printf '%s' '{"type":"authorized_user","client_id":"cid","client_secret":"sec","refresh_token":"ref"}' >"$d/adc.json"
 
 cat >"$d/echo.py" <<'PY'
-import json, socket, ssl, sys
+import json, socket, ssl, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def _handle(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+        if self.path.startswith("/api/v1/sse"):
+            payload = b"data: one\n\ndata: two\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload[:10])
+            self.wfile.flush()
+            time.sleep(1.5)
+            self.wfile.write(payload[10:])
+            self.wfile.flush()
+            return
         out = json.dumps({"method": self.command, "path": self.path,
                           "authorization": self.headers.get("Authorization"),
                           "body": body.decode("utf-8", "replace")}).encode()
@@ -78,7 +95,7 @@ http_listen = "127.0.0.1:${http_port}"
 https_listen = "127.0.0.1:${https_port}"
 max_request_body_bytes = 1048576
 upstream_response_header_timeout_ms = 60000
-upstream_deny_cidrs = []
+upstream_deny_cidrs = ["10.0.0.0/8", "169.254.169.254/32", "fd00:ec2::254/128"]
 
 [tls]
 ca_cert = "$d/ca/ca.crt"
@@ -97,6 +114,10 @@ warn = true
 [[allowlist.rules]]
 host = "localhost"
 paths = ["/api/v1/*"]
+[[allowlist.rules]]
+host = "localhost"
+paths = ["/tls-only/*"]
+require_tls = true
 [[allowlist.rules]]
 host = "oauth2.googleapis.com"
 methods = ["POST"]
@@ -129,7 +150,7 @@ proxy_pid=$!
 
 for _ in $(seq 1 80); do
   if curl -fsS --max-time 0.3 "http://127.0.0.1:${metrics_port}/metrics" >/dev/null 2>&1 &&
-    curl -fsS --max-time 0.3 --cacert "$d/ca/ca.crt" --connect-to "localhost:${target_port}:127.0.0.1:${target_port}" \
+    curl -fsS --max-time 0.3 --cacert "$d/ca/ca.crt" --connect-to "localhost:${target_port}:127.0.0.1:${https_port}" \
       "https://localhost:${target_port}/health" >/dev/null 2>&1; then
     break
   fi
@@ -143,6 +164,24 @@ grep -Fq "Bearer ${real}" <<<"$out"
 grep -Fq '"path": "/api/v1/chat/completions"' <<<"$out"
 echo "ok   secret swap through TLS MITM"
 
+"${local_curl[@]}" -N -H "Authorization: Bearer ${dummy}" "https://localhost:${target_port}/api/v1/sse" >"$d/sse.out" &
+sse_pid=$!
+saw_first=0
+for _ in $(seq 1 10); do
+  if grep -Fq 'data: one' "$d/sse.out"; then
+    saw_first=1
+    break
+  fi
+  sleep 0.05
+done
+wait "$sse_pid"
+if [[ $saw_first -ne 1 ]]; then
+  echo "FAIL streaming response was buffered until completion" >&2
+  exit 1
+fi
+grep -Fq 'data: two' "$d/sse.out"
+echo "ok   streaming response delivers chunks before completion"
+
 stub=$("${local_curl[@]}" --connect-to "oauth2.googleapis.com:443:127.0.0.1:${https_port}" \
   -X POST --data 'grant_type=refresh_token' "https://oauth2.googleapis.com/token")
 [[ "$stub" == '{"access_token":"iron-proxy-stub-token","expires_in":3600,"token_type":"Bearer"}' ]]
@@ -153,6 +192,12 @@ grep -Fq '"path": "/other"' <<<"$out"
 sleep 0.1
 grep -Fq '"action":"warn"' "$d/proxy.log"
 echo "ok   unmatched path allowed in warn mode with warn audit"
+
+missing_code=$(curl -sS --max-time 5 --cacert "$d/ca/ca.crt" --connect-to "localhost:${target_port}:127.0.0.1:${https_port}" \
+  -o "$d/missing.body" -w '%{http_code}' "https://localhost:${target_port}/api/v1/chat/completions")
+[[ "$missing_code" == "403" ]]
+grep -Fq 'secret_required' "$d/missing.body"
+echo "ok   require-missing secret is rejected with 403"
 
 curl -fsS --max-time 5 "http://127.0.0.1:${metrics_port}/metrics" | grep -Fq 'heme_requests_total'
 echo "ok   metrics endpoint responds"
@@ -169,6 +214,61 @@ evil_rc=$?
 set -e
 [[ $evil_rc -ne 0 ]]
 echo "ok   unknown SNI fails handshake"
+
+enforce_http_port=19081
+enforce_https_port=19444
+enforce_metrics_port=19091
+sed "s/^warn = true/warn = false/; s/${http_port}/${enforce_http_port}/g; s/${https_port}/${enforce_https_port}/g; s/${metrics_port}/${enforce_metrics_port}/g" \
+  "$d/config.toml" >"$d/enforce.toml"
+"$proxy" --config "$d/enforce.toml" >"$d/enforce.log" 2>&1 &
+enforce_pid=$!
+for _ in $(seq 1 80); do
+  if curl -fsS --max-time 0.3 "http://127.0.0.1:${enforce_metrics_port}/metrics" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+reject_code=$(curl -sS --max-time 5 --cacert "$d/ca/ca.crt" \
+  --connect-to "localhost:${target_port}:127.0.0.1:${enforce_https_port}" \
+  -o "$d/reject.body" -w '%{http_code}' "https://localhost:${target_port}/other")
+[[ "$reject_code" == "403" ]]
+grep -Fq 'allowlist' "$d/reject.body"
+echo "ok   enforce mode rejects unmatched path with 403"
+
+plain_code=$(curl -sS --max-time 5 --connect-to "localhost:${target_port}:127.0.0.1:${enforce_http_port}" \
+  -o "$d/plain.body" -w '%{http_code}' "http://localhost:${target_port}/tls-only/x")
+[[ "$plain_code" == "403" ]]
+grep -Fq 'allowlist' "$d/plain.body"
+echo "ok   plain HTTP is rejected by a require_tls allowlist rule"
+
+fail_http=19082
+fail_metrics=19092
+sed "s/${http_port}/${fail_http}/g; s/${metrics_port}/${fail_metrics}/g" "$d/config.toml" >"$d/fail.toml"
+"$proxy" --config "$d/fail.toml" >"$d/fail.log" 2>&1 &
+fail_pid=$!
+fail_exited=0
+for _ in $(seq 1 50); do
+  if ! kill -0 "$fail_pid" 2>/dev/null; then
+    fail_exited=1
+    break
+  fi
+  sleep 0.1
+done
+if [[ $fail_exited -ne 1 ]]; then
+  kill -TERM "$fail_pid" 2>/dev/null || true
+  echo "FAIL listener bind failure left a degraded proxy running" >&2
+  exit 1
+fi
+set +e
+wait "$fail_pid"
+fail_rc=$?
+set -e
+[[ $fail_rc -ne 0 ]]
+echo "ok   listener bind failure exits non-zero"
+
+kill -TERM "$enforce_pid" 2>/dev/null || true
+wait "$enforce_pid" 2>/dev/null || true
+enforce_pid=""
 
 kill -TERM "$proxy_pid" 2>/dev/null || true
 for _ in $(seq 1 30); do

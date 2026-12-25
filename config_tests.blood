@@ -70,6 +70,7 @@ priv fn minimal_config(allow_host: str, secret_host: str, secret_name: str) -> s
     [proxy]
     http_listen = "127.0.0.1:20008"
     https_listen = "127.0.0.1:20009"
+    upstream_deny_cidrs = ["10.0.0.0/8"]
     [tls]
     ca_cert = "/ca.crt"
     ca_key = "/ca.key"
@@ -178,6 +179,9 @@ test "invalid configs are rejected" {
     assert rejects_config(minimal_config("openrouter.ai", "evil.test", "swap"))
     assert rejects_config(minimal_config("*.googleapis.com", "googleapis.com.evil.test", "swap"))
     assert rejects_config(minimal_config("openrouter.ai", "openrouter.ai", ""))
+    assert rejects_config(std.text.replace(minimal_config("openrouter.ai", "openrouter.ai", "swap"), "upstream_deny_cidrs = [\"10.0.0.0/8\"]", "upstream_deny_cidrs = []"))
+    assert rejects_config(std.text.replace(minimal_config("openrouter.ai", "openrouter.ai", "swap"), "upstream_deny_cidrs = [\"10.0.0.0/8\"]", "upstream_deny_cidrs = [\"nope\"]"))
+    assert rejects_config(std.text.replace(base, "http_listen  = \"10.250.2.1:20008\"", "http_listen = \"[::1]:20008\""))
 }
 
 test "duplicate secret names are rejected" {
@@ -185,6 +189,7 @@ test "duplicate secret names are rejected" {
     [proxy]
     http_listen = "127.0.0.1:20008"
     https_listen = "127.0.0.1:20009"
+    upstream_deny_cidrs = ["10.0.0.0/8"]
     [tls]
     ca_cert = "/ca.crt"
     ca_key = "/ca.key"

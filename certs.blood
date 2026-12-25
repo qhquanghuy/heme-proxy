@@ -154,6 +154,14 @@ pub fn load_ca(cert_pem: Vec<u8>, key_pem: Vec<u8>) -> LoadedCa fails { CertsErr
     LoadedCa { cert_der, cert_pem: cert_pem.clone(), key }
 }
 
+/// Minimum leaf lifetime (825 days) so long-running proxies do not serve expired MITM leaves.
+pub const MIN_LEAF_VALIDITY_HOURS: u64 = 19_800u64
+
+/// Effective leaf validity hours: configured value, floored at [[MIN_LEAF_VALIDITY_HOURS]].
+pub fn effective_leaf_hours(configured: u64) -> u64 {
+    if configured < MIN_LEAF_VALIDITY_HOURS { MIN_LEAF_VALIDITY_HOURS } else { configured }
+}
+
 // Minimal X.509 writer for wildcard SANs: tls.cert_leaf_p256 rejects `*.` hosts, so the
 // wildcard leaf is signed here with the same public DER and P-256 signing primitives.
 const CERTS_V3: [u8; 5] = [0xa0, 0x03, 0x02, 0x01, 0x02]
@@ -282,7 +290,7 @@ priv fn wildcard_leaf_der(
     leaf_key: [u8; 32],
     serial: [u8; 16],
 ) -> Vec<u8> fails { CertsError } {
-    if !std.text.starts_with(pattern, "*.") || pattern.len > 253u64 {
+    if !std.text.starts_with(pattern, "*.") || pattern.len <= 2u64 || pattern.len > 253u64 {
         fail CertsError { reason: "bad wildcard host" }
     }
     if validity.not_before.ns > validity.not_after.ns {
@@ -345,6 +353,11 @@ priv fn wildcard_leaf_der(
     let san_seq: u64 = w_open(mut out, 0x30u8)
     let pattern_bytes: [u8] = pattern
     w_push(mut out, 0x82u8, pattern_bytes)
+    // Cover the apex alongside `*.domain`: allowlist wildcards include the apex, and TLS clients
+    // match the apex only when it is an explicit SAN.
+    let apex: str = pattern[2u64..pattern.len()].clone()
+    let apex_bytes: [u8] = apex
+    w_push(mut out, 0x82u8, apex_bytes)
     w_close(mut out, san_seq)
     w_ext_close(mut out, m_san)
     w_close(mut out, list)
@@ -418,24 +431,30 @@ pub fn build_identities(
     hosts: Vec<str>,
     validity: tls.CertValidity,
 ) -> Vec<tls.ServerIdentity> needs { std.sys.Random } fails { CertsError } {
+    let LoadedCa { cert_der, cert_pem: _, key } = ca
+    defer std.crypto.Wipe.wipe_in_place(mut key)
     let out: Vec<tls.ServerIdentity> = Vec.new()
     for i in 0..hosts.len() {
         let leaf: GeneratedLeaf = leaf_for_pattern(
             hosts[i],
             validity,
-            ca.cert_der.view_of(),
-            ca.key,
+            cert_der.view_of(),
+            key,
         ) catch {
             CertsError { reason } => {
                 wipe_identities(move out)
                 fail CertsError { reason }
             }
         }
+        let names: Vec<str> = [hosts[i].clone()]
+        if std.text.starts_with(hosts[i], "*.") && hosts[i].len() > 2u64 {
+            names.push(hosts[i][2u64..hosts[i].len()].clone())
+        }
         let id: tls.ServerIdentity = try {
             tls.ServerIdentity.from_pem(
                 leaf.chain_pem.view_of(),
                 leaf.key_pem.view_of(),
-                [hosts[i].clone()],
+                names,
             )?
         } catch {
             e => {

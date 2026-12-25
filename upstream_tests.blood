@@ -107,7 +107,10 @@ test "upstream addrs_allowed rejects any denied address" {
     let empty: Vec<str> = []
     assert !addrs_allowed(empty, deny)
     let none: Vec<str> = []
-    assert addrs_allowed(["203.0.113.9"], none)
+    assert !addrs_allowed(["203.0.113.9"], none)
+    assert !addr_allowed("169.254.169.254", deny)
+    assert !addr_allowed("169.254.169.254", Vec.new())
+    assert !addr_allowed("fd00:ec2::254", deny)
 }
 
 test "strip_hop_by_hop removes standard and connection-nominated headers" {
@@ -127,7 +130,8 @@ test "strip_hop_by_hop removes standard and connection-nominated headers" {
 }
 
 test "upstream forward_request forwards method path query headers and body" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    let deny: Vec<str> = ["10.0.0.0/8"]
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, VettedHostLookup(deny), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         let ready: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
         defer ready.close_drain(|move _: u16| {})
         scope {
@@ -207,7 +211,8 @@ test "upstream forward_request forwards method path query headers and body" {
 }
 
 test "upstream forward_request denies configured cidrs and oversized bodies" {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    let deny: Vec<str> = ["127.0.0.0/8"]
+    provide { std.sys.Host, VettedHostLookup(deny), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         let deny: Vec<str> = ["127.0.0.0/8"]
         let proxy: ProxyConfig = up_proxy(deny, 1024u64)
         let req: Req = Req {
@@ -251,9 +256,9 @@ test "upstream forward_request denies configured cidrs and oversized bodies" {
 }
 
 test "upstream forward_request maps client failures to 502" {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        let none: Vec<str> = []
-        let proxy: ProxyConfig = up_proxy(none, 1024u64)
+    let deny: Vec<str> = ["10.0.0.0/8"]
+    provide { std.sys.Host, VettedHostLookup(deny), http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let proxy: ProxyConfig = up_proxy(deny, 1024u64)
         let req: Req = Req {
             host: "127.0.0.1",
             method: "GET",
@@ -272,4 +277,68 @@ test "upstream forward_request maps client failures to 502" {
         }
         assert failed
     }
+}
+
+
+test "mapped ipv6 addresses normalize and match ipv4 deny cidrs" {
+    assert normalize_ip_text("::ffff:10.0.0.1") == Option.Some("10.0.0.1")
+    assert normalize_ip_text("::ffff:127.0.0.1") == Option.Some("127.0.0.1")
+    assert normalize_ip_text("[::ffff:10.0.0.1]") == Option.None
+    assert cidr_contains("10.0.0.0/8", "::ffff:10.0.0.1")
+    assert cidr_contains("127.0.0.0/8", "::ffff:127.0.0.1")
+    assert !cidr_contains("10.0.0.0/8", "::ffff:11.0.0.1")
+    let deny: Vec<str> = ["10.0.0.0/8"]
+    assert !addrs_allowed(["::ffff:10.0.0.1"], deny)
+    assert addrs_allowed(["::ffff:93.184.216.34"], deny)
+    assert !cidr_contains("10.0.0.0/8", "not-an-ip")
+}
+
+priv fn lookup_error_private(host: str) -> bool needs { http.HostLookup } {
+    let res: Result<Vec<str>, http.FetchError> = try {
+        Result.Ok(http.HostLookup.resolve(host)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        Result.Ok(_) => false,
+        Result.Err(http.FetchError.PrivateAddress { .. }) => true,
+        Result.Err(_) => false,
+    }
+}
+
+test "vetted host lookup checks mapped addresses before dial" {
+    let deny: Vec<str> = ["127.0.0.0/8", "10.0.0.0/8"]
+    provide { std.sys.Dns.Memory, VettedHostLookup(deny) } {
+        std.sys.DnsTable.set("mapped.test", ["::ffff:127.0.0.1"])
+        std.sys.DnsTable.set("ok.test", ["::ffff:93.184.216.34", "93.184.216.35"])
+        std.sys.DnsTable.set("meta.test", ["169.254.169.254"])
+        assert lookup_error_private("mapped.test")
+        assert lookup_error_private("meta.test")
+        let ok: Vec<str> = http.HostLookup.resolve("ok.test")?
+        assert ok.len() == 2u64
+        assert ok[0] == "93.184.216.34"
+        assert ok[1] == "93.184.216.35"
+        let literal: Vec<str> = http.HostLookup.resolve("93.184.216.34")?
+        assert literal.len() == 1u64 && literal[0] == "93.184.216.34"
+    }
+}
+
+
+test "mapped ipv6 cidr laws over random ipv4 addresses" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let a: u64 = rng.below(256u64)
+    let b: u64 = rng.below(256u64)
+    let c: u64 = rng.below(256u64)
+    let d: u64 = rng.below(256u64)
+    let ip: str = "${a}.${b}.${c}.${d}"
+    let mapped: str = "::ffff:${ip}"
+    assert cidr_contains("0.0.0.0/0", mapped)
+    assert cidr_contains("$a.0.0.0/8", mapped)
+    let other: u64 = (a + 1u64) % 256u64
+    if other != a {
+        assert !cidr_contains("${other}.0.0.0/8", mapped)
+    }
+    assert normalize_ip_text(mapped) == Option.Some(ip)
+    let deny: Vec<str> = ["0.0.0.0/0"]
+    assert !addr_allowed(mapped, deny)
 }

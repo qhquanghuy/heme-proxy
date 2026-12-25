@@ -106,13 +106,10 @@ pub fn allowlist_transform(cfg: AllowlistConfig, req: Req, mut trace: AuditTrace
     }
 }
 
-/// Pure request pipeline: precheck path, allowlist, gcp_auth, then pre-resolved secrets.
-pub fn run_request(
+/// Pure preflight: unsafe-path check, allowlist, and GCP token-endpoint stub. Runs before any
+/// credential lookup so denied or short-circuited requests never mint tokens or read secret files.
+pub fn preflight_request(
     allowlist_cfg: AllowlistConfig,
-    gcp_cfg: Vec<GcpAuthConfig>,
-    gcp_token: Option<str>,
-    swaps: Vec<SecretSwap>,
-    unavailable: Vec<str>,
     move req: Req,
     mut trace: AuditTrace,
 ) -> (Req, Outcome) {
@@ -137,6 +134,19 @@ pub fn run_request(
         }
         Option.None => {}
     }
+    (req, Outcome.Continue)
+}
+
+/// Pure credential application: GCP bearer injection, unavailable-secret rejection, and the
+/// pre-resolved secret header swaps.
+pub fn apply_credentials(
+    gcp_cfg: Vec<GcpAuthConfig>,
+    gcp_token: Option<str>,
+    swaps: Vec<SecretSwap>,
+    unavailable: Vec<str>,
+    move req: Req,
+    mut trace: AuditTrace,
+) -> (Req, Outcome) {
     if gcp_match_index(gcp_cfg, req.host, req.method, req.path, req.tls) is Option.Some(_) {
         match gcp_token {
             Option.Some(token) => {
@@ -164,4 +174,21 @@ pub fn run_request(
         return (req, Outcome.Reject { status: 500u16, reason: "secret_unavailable" })
     }
     secrets_transform(swaps, move req, mut trace)
+}
+
+/// Pure request pipeline: preflight (path, allowlist, stub) then pre-resolved credentials.
+priv fn run_request(
+    allowlist_cfg: AllowlistConfig,
+    gcp_cfg: Vec<GcpAuthConfig>,
+    gcp_token: Option<str>,
+    swaps: Vec<SecretSwap>,
+    unavailable: Vec<str>,
+    move req: Req,
+    mut trace: AuditTrace,
+) -> (Req, Outcome) {
+    let (pre_req, pre_outcome): (Req, Outcome) = preflight_request(allowlist_cfg, move req, mut trace)
+    match pre_outcome {
+        Outcome.Continue => apply_credentials(gcp_cfg, gcp_token, swaps, unavailable, move pre_req, mut trace),
+        other => (pre_req, other),
+    }
 }

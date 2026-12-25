@@ -380,7 +380,7 @@ priv fn valid_listen(addr: str, ctx: str) fails { ConfigError } {
     }
     let port: u16 = match parsed {
         .V4 { port, .. } => port,
-        .V6 { port, .. } => port,
+        .V6 { .. } => fail cfg_fail("$ctx: only IPv4 listen addresses are supported"),
     }
     if port == 0u16 {
         fail cfg_fail("$ctx: port must not be 0")
@@ -407,9 +407,15 @@ pub fn validate_config(cfg: Config) fails { ConfigError } {
     if cfg.proxy.upstream_response_header_timeout_ms == 0u64 {
         fail cfg_fail("proxy.upstream_response_header_timeout_ms: must be > 0")
     }
+    if cfg.proxy.upstream_deny_cidrs.len() == 0u64 {
+        fail cfg_fail("proxy.upstream_deny_cidrs: must not be empty")
+    }
     for c in cfg.proxy.upstream_deny_cidrs {
         if c.len() == 0u64 {
             fail cfg_fail("proxy.upstream_deny_cidrs: empty CIDR")
+        }
+        if !valid_cidr(c) {
+            fail cfg_fail("proxy.upstream_deny_cidrs: invalid CIDR '$c'")
         }
     }
     if cfg.tls.ca_cert.len() == 0u64 {

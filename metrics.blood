@@ -62,17 +62,37 @@ priv fn metrics_strip_query(target: str) -> str {
     target.clone()
 }
 
+const METRICS_TOKEN: std.sys.Token = std.sys.Token { raw: 9u64 }
+const METRICS_READ_TIMEOUT_NS: u64 = 2_000_000_000u64
+
 /// Edge handler for one plain HTTP metrics connection; closes with Connection: close semantics.
+/// The request head read is bounded by a 2 s deadline so a stalled client cannot block scrapes.
 pub fn serve_metrics_conn(
     conn: std.os.Fd,
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
-) needs { std.sys.Net } fails { std.sys.IoError } {
+    mut poll: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline_ns: u64 = std.sys.Clock.now().saturating_add(METRICS_READ_TIMEOUT_NS)
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let registered: bool = false
     loop {
+        if rx.len() >= 16_384u64 { break }
+        let now_ns: u64 = std.sys.Clock.now()
+        if now_ns >= deadline_ns { return }
+        let remaining_ns: u64 = deadline_ns - now_ns
+        let want: std.sys.Interest = std.sys.Interest.of(.Readable)
+        if registered {
+            std.sys.Poll.modify_fd(mut poll, conn.borrow(), METRICS_TOKEN, want)?
+        } else {
+            std.sys.Poll.register_fd(mut poll, conn.borrow(), METRICS_TOKEN, want)?
+            registered = true
+        }
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let ready: u64 = std.sys.Poll.wait(mut poll, mut events, Option.Some(remaining_ns))?
+        if ready == 0u64 { return }
         let got: u64 = std.sys.Net.recv_upto(conn, mut rx, 8192u64)?
         if got == 0u64 { return }
         if metrics_find_head_end(rx.view_of()) is Option.Some(_) { break }
-        if rx.len() >= 16_384u64 { break }
     }
     let head: str = std.bytes.to_str(rx.view_of()) ?? ""
     let (method, path): (str, str) = metrics_request_line(head)

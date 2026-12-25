@@ -120,7 +120,7 @@ test "load_ca reads PEM cert and PKCS8 P-256 key and signs leaves" {
     }
 }
 
-test "wildcard leaf signs and verifies for subdomains only" {
+test "wildcard leaf signs and verifies for subdomains and apex" {
     provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
         let now = std.sys.Clock.wall()
         let validity = base_validity()
@@ -138,14 +138,8 @@ test "wildcard leaf signs and verifies for subdomains only" {
             tls.BadServerName { .. } => false
         }
         assert deep_rejected
-        let apex_rejected: bool = try {
-            let _ = verify_chain("example.test", ca.cert_der.view_of(), blocks[0].view_of(), now)?
-            false
-        } catch {
-            tls.CertRejected { fault, .. } => fault == tls.CertError.NameMismatch
-            tls.BadServerName { .. } => false
-        }
-        assert apex_rejected
+        let apex_ok = verify_chain("example.test", ca.cert_der.view_of(), blocks[0].view_of(), now)?
+        assert apex_ok.chain_len == 1
         let other_rejected: bool = try {
             let _ = verify_chain("evil.test", ca.cert_der.view_of(), blocks[0].view_of(), now)?
             false
@@ -208,4 +202,12 @@ test "build_identities produces a config for literal and wildcard patterns" {
         let srv: tls.TlsServer = tls.TlsServer.from_config(move cfg)?
         defer tls.TlsServer.close(move srv)
     }
+}
+
+
+test "effective leaf hours floors short configured values at 825 days" {
+    assert MIN_LEAF_VALIDITY_HOURS == 19_800u64
+    assert effective_leaf_hours(72u64) == 19_800u64
+    assert effective_leaf_hours(0u64) == 19_800u64
+    assert effective_leaf_hours(20_000u64) == 20_000u64
 }

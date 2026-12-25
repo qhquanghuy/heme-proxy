@@ -1,14 +1,5 @@
 namespace heme_proxy;
 
-pub struct ProxyCaches {
-    pub secrets: SecretCache
-    pub gcp: GcpTokenCache
-}
-
-pub fn ProxyCaches.new() -> ProxyCaches {
-    ProxyCaches { secrets: SecretCache.new(), gcp: GcpTokenCache.new() }
-}
-
 /// Splits a validated listen address into BoundServer's IPv4 host-order word and port.
 pub fn listen_addr_parts(addr: str) -> Option<(u32, u16)> {
     let sa: std.sys.SocketAddr = try {
@@ -125,30 +116,24 @@ priv fn parse_proxy_request(req: http.Request, tls: bool) -> Option<Req> {
     Option.Some(proxy_req)
 }
 
-priv fn response_from_upstream(move up: UpstreamResponse) -> http.Response {
-    let content_type: str = ""
-    let headers: str = ""
-    for i in 0..up.headers.len() {
-        let lower: str = std.text.lower(up.headers[i].name)
-        if lower == "content-type" {
-            content_type = up.headers[i].value.clone()
-        } else {
-            headers.push(up.headers[i].name)
-            headers.push(": ")
-            headers.push(up.headers[i].value)
-            headers.push("\r\n")
-        }
-    }
-    let no_body_status: bool = up.status == 204u16 || up.status == 304u16
-    if content_type.len() == 0u64 && !no_body_status {
-        content_type = "application/octet-stream"
-    }
-    let body: http.Body = if no_body_status { http.Body.Empty } else { http.Body.Bytes(up.body) }
-    http.Response {
-        status: up.status,
-        content_type,
-        headers,
-        body,
+struct PendingAudit {
+    host: str
+    method: str
+    path: str
+    trace: AuditTrace
+    start_ms: u64
+}
+
+priv fn finish_pipe_audit(
+    metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+    item: PendingAudit,
+    status: u16,
+    rejected_by: str,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    let duration_ms: u64 = (std.sys.Clock.now() / 1_000_000u64).saturating_sub(item.start_ms)
+    let _ = write_entry(item.host, item.method, item.path, item.trace, status, duration_ms, rejected_by)
+    if rejected_by.len() > 0u64 {
+        bump_metrics(metrics, true)
     }
 }
 
@@ -164,12 +149,19 @@ priv fn bump_metrics(
     })
 }
 
-priv fn release_caches(move caches: std.sync.Mutex<ProxyCaches>) {
-    let _ = std.sync.Mutex.into_inner<ProxyCaches>(move caches)
+priv fn release_caches(
+    move secrets_cache: std.sync.Mutex<SecretCache>,
+    move gcp_cache: std.sync.Mutex<GcpTokenCache>,
+) {
+    let secrets: SecretCache = std.sync.Mutex.into_inner<SecretCache>(move secrets_cache)
+    secrets.wipe()
+    let gcp: GcpTokenCache = std.sync.Mutex.into_inner<GcpTokenCache>(move gcp_cache)
+    gcp.wipe()
 }
 
-priv fn prepare_caches(
-    mut caches: ProxyCaches,
+priv fn prepare_credentials(
+    secrets_cache: std.sync.Mutex<SecretCache>,
+    gcp_cache: std.sync.Mutex<GcpTokenCache>,
     cfg: Config,
     host: str,
     method: str,
@@ -177,29 +169,30 @@ priv fn prepare_caches(
     tls: bool,
 ) -> (Option<str>, Vec<SecretSwap>, Vec<str>)
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let gcp_token: Option<str> = prepare_gcp_token(
-        mut caches.gcp,
+    let gcp_token: Option<str> = prepare_gcp_token_cached(
+        gcp_cache,
         cfg.gcp_auth,
         host,
         method,
         path,
         tls,
     )
-    let (swaps, unavailable): (Vec<SecretSwap>, Vec<str>) = resolve_active_swaps(
-        mut caches.secrets,
-        cfg.secrets,
-        host,
-        method,
-        path,
-        tls,
-    )
+    let (swaps, unavailable): (Vec<SecretSwap>, Vec<str>) = std.sync.Mutex.with<
+        SecretCache,
+        (Vec<SecretSwap>, Vec<str>),
+    >(secrets_cache, |mut c: SecretCache| -> (Vec<SecretSwap>, Vec<str>) {
+        resolve_active_swaps(mut c, cfg.secrets, host, method, path, tls)
+    })
     (gcp_token, swaps, unavailable)
 }
 
 priv fn handle_proxy_request(
     cfg: Config,
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
-    caches: std.sync.Mutex<ProxyCaches>,
+    secrets_cache: std.sync.Mutex<SecretCache>,
+    gcp_cache: std.sync.Mutex<GcpTokenCache>,
+    pending: std.sync.Mutex<Map<u64, PendingAudit>>,
+    meta: http.RequestMeta,
     tls: bool,
     mut req: http.Request,
 ) -> http.Outcome needs { http.Client, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -215,22 +208,29 @@ priv fn handle_proxy_request(
         let response: http.Response = http.Response.text(400u16, "bad host\n")
         return http.Outcome.Reply(response)
     }
-    let prep: (Option<str>, Vec<SecretSwap>, Vec<str>) = std.sync.Mutex.with<
-        ProxyCaches,
-        (Option<str>, Vec<SecretSwap>, Vec<str>),
-    >(caches, |mut c: ProxyCaches| -> (Option<str>, Vec<SecretSwap>, Vec<str>) {
-        prepare_caches(mut c, cfg, proxy_req.host, proxy_req.method, proxy_req.path, proxy_req.tls)
-    })
-    let (gcp_token, swaps, unavailable): (Option<str>, Vec<SecretSwap>, Vec<str>) = prep
-    let (out_req, outcome): (Req, Outcome) = run_request(
-        cfg.allowlist,
-        cfg.gcp_auth,
-        gcp_token,
-        swaps,
-        unavailable,
-        move proxy_req,
-        mut trace,
-    )
+    let (after_pre, pre_outcome): (Req, Outcome) = preflight_request(cfg.allowlist, move proxy_req, mut trace)
+    let (out_req, outcome): (Req, Outcome) = match pre_outcome {
+        Outcome.Continue => {
+            let (gcp_token, swaps, unavailable): (Option<str>, Vec<SecretSwap>, Vec<str>) = prepare_credentials(
+                secrets_cache,
+                gcp_cache,
+                cfg,
+                after_pre.host,
+                after_pre.method,
+                after_pre.path,
+                after_pre.tls,
+            )
+            apply_credentials(
+                cfg.gcp_auth,
+                gcp_token,
+                swaps,
+                unavailable,
+                move after_pre,
+                mut trace,
+            )
+        }
+        other => (after_pre, other),
+    }
     let rejected_by: str = ""
     let response: http.Response = match outcome {
         Outcome.Stub { status, content_type, body } => http.Response {
@@ -244,9 +244,22 @@ priv fn handle_proxy_request(
             http.Response.text(status, "${reason}\n")
         }
         Outcome.Continue => {
-            let up_res: Result<UpstreamResponse, UpstreamError> = try forward_request(out_req, cfg.proxy)
-            match up_res {
-                Result.Ok(up) => response_from_upstream(move up),
+            let req_res: Result<http.ClientRequest, UpstreamError> = try build_upstream_request(out_req, cfg.proxy)
+            match req_res {
+                Result.Ok(creq) => {
+                    let item: PendingAudit = PendingAudit {
+                        host: out_req.host.clone(),
+                        method: out_req.method.clone(),
+                        path: out_req.path.clone(),
+                        trace,
+                        start_ms: std.sys.Clock.now() / 1_000_000u64,
+                    }
+                    std.sync.Mutex.with<Map<u64, PendingAudit>, ()>(pending, |mut m: Map<u64, PendingAudit>| -> () {
+                        let _ = m.put(meta.request_id, item)
+                    })
+                    bump_metrics(metrics, false)
+                    return http.Outcome.Pipe { upstream: creq }
+                }
                 Result.Err(err) => {
                     rejected_by = err.reason.clone()
                     http.Response.text(err.status, "${err.reason}\n")
@@ -261,14 +274,21 @@ priv fn handle_proxy_request(
     http.Outcome.Reply(response)
 }
 
+priv fn release_pending(move pending: std.sync.Mutex<Map<u64, PendingAudit>>) {
+    let _ = std.sync.Mutex.into_inner<Map<u64, PendingAudit>>(move pending)
+}
+
 /// Catch-all reverse proxy exchange used by both the HTTP and HTTPS listeners.
 pub layer ProxyExchange(
     cfg: Config,
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
     tls: bool,
 ): http.Exchange needs { http.Client, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let caches: std.sync.Mutex<ProxyCaches> = std.sync.Mutex.new<ProxyCaches>(ProxyCaches.new())
-    defer release_caches(move caches)
+    let secrets_cache: std.sync.Mutex<SecretCache> = std.sync.Mutex.new<SecretCache>(SecretCache.new())
+    let gcp_cache: std.sync.Mutex<GcpTokenCache> = std.sync.Mutex.new<GcpTokenCache>(GcpTokenCache.new())
+    let pending: std.sync.Mutex<Map<u64, PendingAudit>> = std.sync.Mutex.new<Map<u64, PendingAudit>>(Map.new<u64, PendingAudit>())
+    defer release_caches(move secrets_cache, move gcp_cache)
+    defer release_pending(move pending)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/*rest", 0u32)?
@@ -281,8 +301,31 @@ pub layer ProxyExchange(
         b.add(http.Method.Trace, "/*rest", 7u32)?
     }
 
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        handle_proxy_request(cfg, metrics, caches, tls, mut req)
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        handle_proxy_request(cfg, metrics, secrets_cache, gcp_cache, pending, meta, tls, mut req)
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let taken: Option<PendingAudit> = std.sync.Mutex.with<Map<u64, PendingAudit>, Option<PendingAudit>>(pending, |mut m: Map<u64, PendingAudit>| -> Option<PendingAudit> {
+            m.remove(meta.request_id)
+        })
+        match taken {
+            Option.Some(item) => {
+                let rejected: str = if head.status >= 500u16 { "upstream_error" } else { "" }
+                finish_pipe_audit(metrics, item, head.status, rejected)
+            }
+            Option.None => {}
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let taken: Option<PendingAudit> = std.sync.Mutex.with<Map<u64, PendingAudit>, Option<PendingAudit>>(pending, |mut m: Map<u64, PendingAudit>| -> Option<PendingAudit> {
+            m.remove(meta.request_id)
+        })
+        match taken {
+            Option.Some(item) => finish_pipe_audit(metrics, item, 499u16, "client_closed"),
+            Option.None => {}
+        }
     }
 }
 
@@ -290,8 +333,8 @@ pub fn run_http_server(
     cfg: Config,
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
 ) -> u8 needs {
-    http.Client, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio,
-    std.sys.Net, std.sys.Poll,
+    http.Client, http.HostLookup, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random,
+    std.sys.Stdio, std.sys.TlsRoots, std.sys.Net, std.sys.Poll,
 } {
     let Option.Some(parts) = listen_addr_parts(cfg.proxy.http_listen) else {
         std.sys.Stdio.eprintln("heme-proxy: unsupported http_listen address")
@@ -312,13 +355,14 @@ pub fn run_http_server(
         }
     }
     defer handle.release()
+    let client_cfg: http.ClientReactorConfig = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
     let run_res: bool = try {
         provide {
             ProxyExchange(cfg, metrics, false),
             http.Ticker.None,
             http.SseHub.None,
             http.WorkerLane.None,
-            http.PipeLane.None,
+            http.PipeLane.Live(http.PipeConfig { client: client_cfg }),
         } {
             srv.run()?
         }
@@ -337,8 +381,8 @@ pub fn run_https_server(
     cfg: Config,
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
 ) -> u8 needs {
-    http.Client, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio,
-    std.sys.Net, std.sys.Poll,
+    http.Client, http.HostLookup, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random,
+    std.sys.Stdio, std.sys.TlsRoots, std.sys.Net, std.sys.Poll,
 } {
     let Option.Some(parts) = listen_addr_parts(cfg.proxy.https_listen) else {
         std.sys.Stdio.eprintln("heme-proxy: unsupported https_listen address")
@@ -370,7 +414,7 @@ pub fn run_https_server(
         }
     }
     let now = std.sys.Clock.wall()
-    let hours: i64 = cfg.tls.leaf_expiry_hours.to_i64()
+    let hours: i64 = effective_leaf_hours(cfg.tls.leaf_expiry_hours).to_i64()
     let validity: tls.CertValidity = tls.CertValidity {
         not_before: std.time.add(now, std.time.seconds(-3600i64)) ?? now,
         not_after: std.time.add(now, std.time.seconds(hours * 3600i64)) ?? now,
@@ -408,13 +452,14 @@ pub fn run_https_server(
         }
     }
     defer handle.release()
+    let client_cfg: http.ClientReactorConfig = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
     let run_res: bool = try {
         provide {
             ProxyExchange(cfg, metrics, true),
             http.Ticker.None,
             http.SseHub.None,
             http.WorkerLane.None,
-            http.PipeLane.None,
+            http.PipeLane.Live(http.PipeConfig { client: client_cfg }),
         } {
             srv.run_tls(move tls_srv)?
         }
@@ -432,7 +477,7 @@ pub fn run_https_server(
 pub fn run_metrics_server(
     cfg: Config,
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
-) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let sa: std.sys.SocketAddr = try {
         std.sys.SocketAddr.parse(cfg.metrics.listen)?
     } catch {
@@ -450,6 +495,15 @@ pub fn run_metrics_server(
         }
     }
     defer std.sys.Net.close_quiet(move listener)
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Stdio.eprintln("heme-proxy: metrics poll open failed: $e")
+            return 1
+        }
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
     loop {
         let conn: std.os.Fd = try {
             std.sys.Net.accept(listener)?
@@ -457,7 +511,7 @@ pub fn run_metrics_server(
             std.sys.IoError { .. } => break,
         }
         let _ = try {
-            serve_metrics_conn(conn, metrics)?
+            serve_metrics_conn(conn, metrics, mut poller)?
             true
         } catch {
             std.sys.IoError { .. } => false,

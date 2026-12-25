@@ -132,6 +132,41 @@ test "rule tls requirement gates plain http requests" {
     assert outcome2 is Outcome.Continue
 }
 
+test "preflight stops before credentials for rejects and stubs" {
+    let rules: Vec<Rule> = [
+        rule("openrouter.ai", str_vec([]), str_vec(["/api/v1/*"]), false),
+    ]
+    let cfg: AllowlistConfig = allow_config(false, rules)
+    let req: Req = Req.simple("evil.test", "GET", "/x", true)
+    let trace: AuditTrace = AuditTrace.empty()
+    let (_, outcome): (Req, Outcome) = preflight_request(cfg, move req, mut trace)
+    assert outcome is Outcome.Reject { status: 403u16, reason: "allowlist" }
+    assert trace.records.len() == 1u64
+
+    let rules2: Vec<Rule> = [
+        rule("oauth2.googleapis.com", str_vec(["POST"]), str_vec(["/token"]), true),
+    ]
+    let cfg2: AllowlistConfig = allow_config(false, rules2)
+    let stub_req: Req = Req.simple("oauth2.googleapis.com", "POST", "/token", true)
+    let trace2: AuditTrace = AuditTrace.empty()
+    let (_, stub_outcome): (Req, Outcome) = preflight_request(cfg2, move stub_req, mut trace2)
+    match stub_outcome {
+        Outcome.Stub { status, .. } => assert status == 200u16,
+        _ => assert false,
+    }
+    assert trace2.records.len() == 2u64
+    assert trace2.records[1].action == "stub"
+
+    let ok_req: Req = Req.simple("openrouter.ai", "GET", "/api/v1/models", true)
+    let trace3: AuditTrace = AuditTrace.empty()
+    let (after, pre): (Req, Outcome) = preflight_request(cfg, move ok_req, mut trace3)
+    assert pre is Outcome.Continue
+    let swaps: Vec<SecretSwap> = Vec.new()
+    let (_, applied): (Req, Outcome) = apply_credentials(Vec.new(), Option.None, swaps, Vec.new(), move after, mut trace3)
+    assert applied is Outcome.Continue
+    assert trace3.records.len() == 1u64
+}
+
 test "Req.simple fills empty headers, body, and query" {
     let req: Req = Req.simple("example.com", "GET", "/p", true)
     assert req.query == ""
