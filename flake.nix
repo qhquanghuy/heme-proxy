@@ -12,13 +12,15 @@
           sha256 = "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a";
         };
         sourceRoot = ".";
-        nativeBuildInputs = [ pkgs.autoPatchelfHook ];
-        buildInputs = [ pkgs.stdenv.cc.cc.lib ];
+        dontFixup = true;
+        # Do not patchelf the binary: blood hashes /proc/self/exe against std-store/sysroot.k2.
+        # Run it through the host's nix-ld instead.
         installPhase = ''
           mkdir -p $out/bin
-          cp -r . $out/
-          chmod +x $out/blood
+          cp -r blood blood-dev std-store $out/
+          chmod +x $out/blood $out/blood-dev
           ln -s ../blood $out/bin/blood
+          ln -s ../blood-dev $out/bin/blood-dev
         '';
       };
     in {
