@@ -1,0 +1,515 @@
+namespace heme_proxy;
+
+@derive(std.Eq)
+pub struct Config {
+    pub proxy: ProxyConfig
+    pub tls: TlsConfig
+    pub metrics: MetricsConfig
+    pub log: LogConfig
+    pub allowlist: AllowlistConfig
+    pub secrets: Vec<SecretConfig>
+    pub gcp_auth: Vec<GcpAuthConfig>
+    pub aws_auth: Vec<AwsAuthConfig>
+}
+
+@derive(std.Eq)
+pub struct ProxyConfig {
+    pub http_listen: str
+    pub https_listen: str
+    pub max_request_body_bytes: u64
+    pub upstream_response_header_timeout_ms: u64
+    pub upstream_deny_cidrs: Vec<str>
+}
+
+@derive(std.Eq)
+pub struct TlsConfig {
+    pub ca_cert: str
+    pub ca_key: str
+    pub leaf_expiry_hours: u64
+}
+
+@derive(std.Eq)
+pub struct MetricsConfig {
+    pub listen: str
+}
+
+@derive(std.Eq)
+pub struct LogConfig {
+    pub level: str
+}
+
+@derive(std.Eq)
+pub struct AllowlistConfig {
+    pub warn: bool
+    pub rules: Vec<Rule>
+}
+
+@derive(std.Eq)
+pub struct SecretConfig {
+    pub name: str
+    pub proxy_value: str
+    pub match_headers: Vec<str>
+    pub require: bool
+    pub source: SecretSource
+    pub rules: Vec<Rule>
+}
+
+@derive(std.Eq)
+pub enum SecretSource {
+    File { path: str, ttl_ms: u64 },
+}
+
+@derive(std.Eq)
+pub struct GcpAuthConfig {
+    pub adc_path: str
+    pub scopes: Vec<str>
+    pub rules: Vec<Rule>
+}
+
+@derive(std.Eq)
+pub struct AwsAuthConfig {
+    pub sso_cache_dir: str
+    pub sso_start_url: str
+    pub sso_region: str
+    pub account_id: str
+    pub role_name: str
+    pub rules: Vec<Rule>
+}
+
+pub struct ConfigError {
+    pub message: str
+}
+
+priv fn cfg_fail(move message: str) -> ConfigError {
+    ConfigError { message }
+}
+
+priv fn str_in(xs: [str], x: str) -> bool {
+    for i in 0..xs.len {
+        if xs[i] == x { return true }
+    }
+    false
+}
+
+priv fn check_keys(v: toml.Value, ctx: str, allowed: [str]) fails { ConfigError } {
+    let toml.Value.Table { entries } = v else {
+        fail cfg_fail("$ctx: expected a table")
+    }
+    for e in entries {
+        if !str_in(allowed, e.key) {
+            fail cfg_fail("unknown key $ctx.${e.key}")
+        }
+    }
+}
+
+priv fn req_str(t: toml.Value, key: str, ctx: str) -> str fails { ConfigError } {
+    match t.get_str(key) {
+        Option.Some(s) => s,
+        Option.None => fail cfg_fail("$ctx.$key: missing or not a string"),
+    }
+}
+
+priv fn opt_str(t: toml.Value, key: str, default: str) -> str {
+    t.get_str(key) ?? default
+}
+
+priv fn opt_bool(t: toml.Value, key: str, default: bool) -> bool {
+    t.get_bool(key) ?? default
+}
+
+priv fn opt_u64(t: toml.Value, key: str, default: u64, ctx: str) -> u64 fails { ConfigError } {
+    match t.get_int(key) {
+        Option.Some(n) => {
+            if n < 0i64 {
+                fail cfg_fail("$ctx.$key: must not be negative")
+            }
+            n.to_u64()
+        }
+        Option.None => default,
+    }
+}
+
+priv fn opt_str_vec(t: toml.Value, key: str, ctx: str) -> Vec<str> fails { ConfigError } {
+    match t.get(key) {
+        Option.Some(found) => match found {
+            toml.Value.Array { items } => {
+                let out: Vec<str> = Vec.new()
+                for item in items {
+                    match item {
+                        toml.Value.Str { v } => out.push(v.clone()),
+                        _ => fail cfg_fail("$ctx.$key: expected an array of strings"),
+                    }
+                }
+                out
+            }
+            _ => fail cfg_fail("$ctx.$key: expected an array of strings"),
+        }
+        Option.None => Vec.new(),
+    }
+}
+
+priv fn opt_tables(t: toml.Value, key: str, ctx: str) -> Vec<toml.Value> fails { ConfigError } {
+    match t.get(key) {
+        Option.Some(found) => match found {
+            toml.Value.Array { items } => {
+                let out: Vec<toml.Value> = Vec.new()
+                for item in items {
+                    match item {
+                        toml.Value.Table { .. } => out.push(item.clone()),
+                        _ => fail cfg_fail("$ctx.$key: expected an array of tables"),
+                    }
+                }
+                out
+            }
+            _ => fail cfg_fail("$ctx.$key: expected an array of tables"),
+        }
+        Option.None => Vec.new(),
+    }
+}
+
+priv fn req_table(t: toml.Value, key: str, ctx: str) -> toml.Value fails { ConfigError } {
+    match t.get(key) {
+        Option.Some(found) => match found {
+            toml.Value.Table { .. } => found.clone(),
+            _ => fail cfg_fail("$ctx.$key: expected a table"),
+        },
+        Option.None => fail cfg_fail("$ctx.$key: missing table"),
+    }
+}
+
+/// Duration string with an `ms`, `s`, `m` or `h` suffix.
+pub fn parse_duration_ms(text: str) -> Option<u64> {
+    let unit_len: u64 = if std.text.ends_with(text, "ms") {
+        2u64
+    } else if std.text.ends_with(text, "s") || std.text.ends_with(text, "m") || std.text.ends_with(text, "h") {
+        1u64
+    } else {
+        return Option.None
+    }
+    let digits: u64 = text.len() - unit_len
+    if digits == 0u64 { return Option.None }
+    let number: str = text[0u64..digits].clone()
+    let n: u64 = try { std.num.parse_u64(number)? } catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
+    }
+    if n == 0u64 { return Option.None }
+    let mult: u64 = if unit_len == 2u64 {
+        1u64
+    } else if std.text.ends_with(text, "s") {
+        1000u64
+    } else if std.text.ends_with(text, "m") {
+        60_000u64
+    } else {
+        3_600_000u64
+    }
+    let ms: u64 = try { std.u64.checked_mul(n, mult)? } catch {
+        std.Overflow { .. } => return Option.None,
+    }
+    Option.Some(ms)
+}
+
+priv fn parse_rules_field(v: toml.Value, key: str, ctx: str) -> Vec<Rule> fails { ConfigError } {
+    let raw: Vec<toml.Value> = opt_tables(v, key, ctx)?
+    let out: Vec<Rule> = Vec.new()
+    for i in 0..raw.len() {
+        out.push(parse_rule(raw[i], "$ctx.$key[${i}]")?)
+    }
+    out
+}
+
+priv fn parse_rule(v: toml.Value, ctx: str) -> Rule fails { ConfigError } {
+    check_keys(v, ctx, ["host", "methods", "paths", "require_tls"])?
+    let host: str = req_str(v, "host", ctx)?
+    if !valid_host_pattern(host) {
+        fail cfg_fail("$ctx.host: invalid host pattern '$host'")
+    }
+    let methods: Vec<str> = opt_str_vec(v, "methods", ctx)?
+    for m in methods {
+        if m.len() == 0u64 {
+            fail cfg_fail("$ctx.methods: empty method")
+        }
+    }
+    let paths: Vec<str> = opt_str_vec(v, "paths", ctx)?
+    for p in paths {
+        if !std.text.starts_with(p, "/") {
+            fail cfg_fail("$ctx.paths: path must start with '/': '$p'")
+        }
+    }
+    Rule {
+        host,
+        methods,
+        paths,
+        require_tls: opt_bool(v, "require_tls", false),
+    }
+}
+
+priv fn parse_proxy(v: toml.Value) -> ProxyConfig fails { ConfigError } {
+    check_keys(v, "proxy", ["http_listen", "https_listen", "max_request_body_bytes", "upstream_response_header_timeout_ms", "upstream_deny_cidrs"])?
+    ProxyConfig {
+        http_listen: req_str(v, "http_listen", "proxy")?,
+        https_listen: req_str(v, "https_listen", "proxy")?,
+        max_request_body_bytes: opt_u64(v, "max_request_body_bytes", 104_857_600u64, "proxy")?,
+        upstream_response_header_timeout_ms: opt_u64(v, "upstream_response_header_timeout_ms", 600_000u64, "proxy")?,
+        upstream_deny_cidrs: opt_str_vec(v, "upstream_deny_cidrs", "proxy")?,
+    }
+}
+
+priv fn parse_tls(v: toml.Value) -> TlsConfig fails { ConfigError } {
+    check_keys(v, "tls", ["ca_cert", "ca_key", "leaf_expiry_hours"])?
+    TlsConfig {
+        ca_cert: req_str(v, "ca_cert", "tls")?,
+        ca_key: req_str(v, "ca_key", "tls")?,
+        leaf_expiry_hours: opt_u64(v, "leaf_expiry_hours", 72u64, "tls")?,
+    }
+}
+
+priv fn parse_metrics(v: toml.Value) -> MetricsConfig fails { ConfigError } {
+    check_keys(v, "metrics", ["listen"])?
+    MetricsConfig { listen: req_str(v, "listen", "metrics")? }
+}
+
+priv fn parse_log(v: toml.Value) -> LogConfig fails { ConfigError } {
+    check_keys(v, "log", ["level"])?
+    LogConfig { level: opt_str(v, "level", "info") }
+}
+
+priv fn parse_allowlist(v: toml.Value) -> AllowlistConfig fails { ConfigError } {
+    check_keys(v, "allowlist", ["warn", "rules"])?
+    AllowlistConfig {
+        warn: opt_bool(v, "warn", false),
+        rules: parse_rules_field(v, "rules", "allowlist")?,
+    }
+}
+
+priv fn parse_source(v: toml.Value, ctx: str) -> SecretSource fails { ConfigError } {
+    check_keys(v, ctx, ["type", "path", "ttl"])?
+    let kind: str = req_str(v, "type", ctx)?
+    if kind != "file" {
+        fail cfg_fail("$ctx.type: unsupported source type '$kind'")
+    }
+    let path: str = req_str(v, "path", ctx)?
+    if path.len() == 0u64 {
+        fail cfg_fail("$ctx.path: must not be empty")
+    }
+    let ttl_text: str = req_str(v, "ttl", ctx)?
+    let Option.Some(ttl_ms) = parse_duration_ms(ttl_text) else {
+        fail cfg_fail("$ctx.ttl: invalid duration '$ttl_text'")
+    }
+    SecretSource.File { path, ttl_ms }
+}
+
+priv fn parse_secret(v: toml.Value, ctx: str) -> SecretConfig fails { ConfigError } {
+    check_keys(v, ctx, ["name", "proxy_value", "match_headers", "require", "source", "rules"])?
+    SecretConfig {
+        name: req_str(v, "name", ctx)?,
+        proxy_value: req_str(v, "proxy_value", ctx)?,
+        match_headers: opt_str_vec(v, "match_headers", ctx)?,
+        require: opt_bool(v, "require", false),
+        source: parse_source(req_table(v, "source", ctx), "$ctx.source")?,
+        rules: parse_rules_field(v, "rules", ctx)?,
+    }
+}
+
+priv fn parse_gcp(v: toml.Value, ctx: str) -> GcpAuthConfig fails { ConfigError } {
+    check_keys(v, ctx, ["adc_path", "scopes", "rules"])?
+    GcpAuthConfig {
+        adc_path: req_str(v, "adc_path", ctx)?,
+        scopes: opt_str_vec(v, "scopes", ctx)?,
+        rules: parse_rules_field(v, "rules", ctx)?,
+    }
+}
+
+priv fn parse_aws(v: toml.Value, ctx: str) -> AwsAuthConfig fails { ConfigError } {
+    check_keys(v, ctx, ["sso_cache_dir", "sso_start_url", "sso_region", "account_id", "role_name", "rules"])?
+    AwsAuthConfig {
+        sso_cache_dir: req_str(v, "sso_cache_dir", ctx)?,
+        sso_start_url: req_str(v, "sso_start_url", ctx)?,
+        sso_region: req_str(v, "sso_region", ctx)?,
+        account_id: req_str(v, "account_id", ctx)?,
+        role_name: req_str(v, "role_name", ctx)?,
+        rules: parse_rules_field(v, "rules", ctx)?,
+    }
+}
+
+pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    let root: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg } => fail cfg_fail("toml:${line}:${col}: $msg"),
+    }
+    check_keys(root, "config", ["proxy", "tls", "metrics", "log", "allowlist", "secrets", "gcp_auth", "aws_auth"])?
+    let proxy: ProxyConfig = parse_proxy(req_table(root, "proxy", "config")?)?
+    let tls_cfg: TlsConfig = parse_tls(req_table(root, "tls", "config")?)?
+    let metrics: MetricsConfig = parse_metrics(req_table(root, "metrics", "config")?)?
+    let log: LogConfig = match root.get("log") {
+        Option.Some(v) => parse_log(v)?,
+        Option.None => LogConfig { level: "info" },
+    }
+    let allowlist: AllowlistConfig = match root.get("allowlist") {
+        Option.Some(v) => parse_allowlist(v)?,
+        Option.None => AllowlistConfig { warn: false, rules: Vec.new() },
+    }
+    let secrets_raw: Vec<toml.Value> = opt_tables(root, "secrets", "config")?
+    let gcp_raw: Vec<toml.Value> = opt_tables(root, "gcp_auth", "config")?
+    let aws_raw: Vec<toml.Value> = opt_tables(root, "aws_auth", "config")?
+    let secrets: Vec<SecretConfig> = Vec.new()
+    for i in 0..secrets_raw.len() {
+        secrets.push(parse_secret(secrets_raw[i], "secrets[${i}]")?)
+    }
+    let gcp_auth: Vec<GcpAuthConfig> = Vec.new()
+    for i in 0..gcp_raw.len() {
+        gcp_auth.push(parse_gcp(gcp_raw[i], "gcp_auth[${i}]")?)
+    }
+    let aws_auth: Vec<AwsAuthConfig> = Vec.new()
+    for i in 0..aws_raw.len() {
+        aws_auth.push(parse_aws(aws_raw[i], "aws_auth[${i}]")?)
+    }
+    let cfg: Config = Config { proxy, tls: tls_cfg, metrics, log, allowlist, secrets, gcp_auth, aws_auth }
+    validate_config(cfg)?
+    cfg
+}
+
+priv fn valid_listen(addr: str, ctx: str) fails { ConfigError } {
+    let parsed: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse(addr)?
+    } catch {
+        std.Malformed { .. } => fail cfg_fail("$ctx: invalid listen address '$addr'"),
+    }
+    let port: u16 = match parsed {
+        .V4 { port, .. } => port,
+        .V6 { port, .. } => port,
+    }
+    if port == 0u16 {
+        fail cfg_fail("$ctx: port must not be 0")
+    }
+}
+
+priv fn rule_covered(allow: Vec<Rule>, rule: Rule) -> bool {
+    for i in 0..allow.len() {
+        if host_covers(allow[i].host, rule.host) { return true }
+    }
+    false
+}
+
+pub fn validate_config(cfg: Config) fails { ConfigError } {
+    valid_listen(cfg.proxy.http_listen, "proxy.http_listen")?
+    valid_listen(cfg.proxy.https_listen, "proxy.https_listen")?
+    valid_listen(cfg.metrics.listen, "metrics.listen")?
+    if cfg.proxy.http_listen == cfg.proxy.https_listen {
+        fail cfg_fail("proxy.http_listen and proxy.https_listen must differ")
+    }
+    if cfg.proxy.max_request_body_bytes == 0u64 {
+        fail cfg_fail("proxy.max_request_body_bytes: must be > 0")
+    }
+    if cfg.proxy.upstream_response_header_timeout_ms == 0u64 {
+        fail cfg_fail("proxy.upstream_response_header_timeout_ms: must be > 0")
+    }
+    for c in cfg.proxy.upstream_deny_cidrs {
+        if c.len() == 0u64 {
+            fail cfg_fail("proxy.upstream_deny_cidrs: empty CIDR")
+        }
+    }
+    if cfg.tls.ca_cert.len() == 0u64 {
+        fail cfg_fail("tls.ca_cert: must not be empty")
+    }
+    if cfg.tls.ca_key.len() == 0u64 {
+        fail cfg_fail("tls.ca_key: must not be empty")
+    }
+    if cfg.tls.leaf_expiry_hours == 0u64 {
+        fail cfg_fail("tls.leaf_expiry_hours: must be > 0")
+    }
+    if !str_in(["debug", "info", "warn", "error"], cfg.log.level) {
+        fail cfg_fail("log.level: invalid level '${cfg.log.level}'")
+    }
+    for i in 0..cfg.allowlist.rules.len() {
+        if !valid_host_pattern(cfg.allowlist.rules[i].host) {
+            fail cfg_fail("allowlist.rules[${i}].host: invalid host pattern")
+        }
+    }
+    for i in 0..cfg.secrets.len() {
+        let sec: SecretConfig = cfg.secrets[i]
+        if sec.name.len() == 0u64 {
+            fail cfg_fail("secrets[${i}].name: must not be empty")
+        }
+        for j in 0..i {
+            if cfg.secrets[j].name == sec.name {
+                fail cfg_fail("secrets[${i}].name: duplicate name '${sec.name}'")
+            }
+        }
+        if sec.proxy_value.len() == 0u64 {
+            fail cfg_fail("secrets[${i}].proxy_value: must not be empty")
+        }
+        for h in sec.match_headers {
+            if h.len() == 0u64 {
+                fail cfg_fail("secrets[${i}].match_headers: empty header name")
+            }
+        }
+        match sec.source {
+            .File { path, ttl_ms } => {
+                if path.len() == 0u64 {
+                    fail cfg_fail("secrets[${i}].source.path: must not be empty")
+                }
+                if ttl_ms == 0u64 {
+                    fail cfg_fail("secrets[${i}].source.ttl: must be > 0")
+                }
+            }
+        }
+        for r in sec.rules {
+            if !rule_covered(cfg.allowlist.rules, r) {
+                fail cfg_fail("secrets[${i}].rules: host '${r.host}' is not covered by the allowlist")
+            }
+        }
+    }
+    for i in 0..cfg.gcp_auth.len() {
+        let g: GcpAuthConfig = cfg.gcp_auth[i]
+        if g.adc_path.len() == 0u64 {
+            fail cfg_fail("gcp_auth[${i}].adc_path: must not be empty")
+        }
+        if g.scopes.len() == 0u64 {
+            fail cfg_fail("gcp_auth[${i}].scopes: must not be empty")
+        }
+        for s in g.scopes {
+            if s.len() == 0u64 {
+                fail cfg_fail("gcp_auth[${i}].scopes: empty scope")
+            }
+        }
+        for r in g.rules {
+            if !rule_covered(cfg.allowlist.rules, r) {
+                fail cfg_fail("gcp_auth[${i}].rules: host '${r.host}' is not covered by the allowlist")
+            }
+        }
+    }
+    for i in 0..cfg.aws_auth.len() {
+        let a: AwsAuthConfig = cfg.aws_auth[i]
+        if a.sso_cache_dir.len() == 0u64 || a.sso_start_url.len() == 0u64 || a.sso_region.len() == 0u64 || a.account_id.len() == 0u64 || a.role_name.len() == 0u64 {
+            fail cfg_fail("aws_auth[${i}]: fields must not be empty")
+        }
+        for r in a.rules {
+            if !rule_covered(cfg.allowlist.rules, r) {
+                fail cfg_fail("aws_auth[${i}].rules: host '${r.host}' is not covered by the allowlist")
+            }
+        }
+    }
+}
+
+priv fn ensure_readable(path: str, ctx: str) needs { std.sys.Fs } fails { ConfigError } {
+    let _ = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail cfg_fail("$ctx: cannot read '$path'"),
+    }
+}
+
+pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail cfg_fail("cannot read config '$path'"),
+        std.Malformed { .. } => fail cfg_fail("config '$path' is not valid UTF-8"),
+    }
+    let cfg: Config = parse_config(text)?
+    ensure_readable(cfg.tls.ca_cert, "tls.ca_cert")?
+    ensure_readable(cfg.tls.ca_key, "tls.ca_key")?
+    cfg
+}

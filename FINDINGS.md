@@ -18,3 +18,12 @@
 - `blood pkg add` takes one package per call and requires `--caps`/manifest approval. Wrote
   `deps`/`grants` into `package.blood` directly per `blood guide packages`.
 - Generated `main` signature is `pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError }`.
+
+## §5 Config
+
+- The plan's "Full example" config has an `[[aws_auth]]` rule for `*.amazonaws.com`
+  but no matching allowlist rule, while §5 also requires every swap/gcp/aws rule to be
+  covered by the allowlist. Validation enforces the rule; the test fixture adds
+  `[[allowlist.rules]] host = "*.amazonaws.com"` to the example.
+- `toml` exposes no whole-document schema check, so `config.blood` checks allowed keys
+  per table explicitly and maps `toml.Error` / IO errors to `ConfigError`.

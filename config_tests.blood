@@ -1,0 +1,246 @@
+namespace heme_proxy;
+
+priv fn example_config() -> str {
+    """
+    [proxy]
+    http_listen  = "10.250.2.1:20008"
+    https_listen = "10.250.2.1:20009"
+    max_request_body_bytes = 104857600
+    upstream_response_header_timeout_ms = 600000
+    upstream_deny_cidrs = ["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","100.64.0.0/10",
+                           "169.254.0.0/16","127.0.0.0/8","::1/128","fc00::/7","fe80::/10"]
+
+    [tls]
+    ca_cert = "/run/credentials/heme-proxy-anymind.service/ca.crt"
+    ca_key  = "/run/credentials/heme-proxy-anymind.service/ca.key"
+    leaf_expiry_hours = 72
+
+    [metrics]
+    listen = "127.0.0.1:20010"
+
+    [log]
+    level = "info"
+
+    [allowlist]
+    warn = true
+    [[allowlist.rules]]
+    host = "openrouter.ai"
+    paths = ["/api/v1/*"]
+    [[allowlist.rules]]
+    host = "*.googleapis.com"
+    [[allowlist.rules]]
+    host = "oauth2.googleapis.com"
+    methods = ["POST"]
+    paths = ["/token"]
+    [[allowlist.rules]]
+    host = "*.amazonaws.com"
+
+    [[secrets]]
+    name = "openrouter"
+    proxy_value = "iron-proxy-dummy-openrouter-key"
+    match_headers = ["Authorization"]
+    require = true
+    source = { type = "file", path = "/run/credentials/heme-proxy-anymind.service/openrouter-api-key", ttl = "1m" }
+    [[secrets.rules]]
+    host = "openrouter.ai"
+    paths = ["/api/v1/*"]
+    require_tls = true
+
+    [[gcp_auth]]
+    adc_path = "/run/credentials/heme-proxy-anymind.service/gcp-adc.json"
+    scopes = ["https://www.googleapis.com/auth/cloud-platform.readonly"]
+    [[gcp_auth.rules]]
+    host = "*.googleapis.com"
+    require_tls = true
+
+    [[aws_auth]]
+    sso_cache_dir = "/var/lib/heme-proxy/sso-cache"
+    sso_start_url = "https://example.awsapps.com/start"
+    sso_region = "ap-southeast-1"
+    account_id = "123456789012"
+    role_name = "DeveloperAccess"
+    [[aws_auth.rules]]
+    host = "*.amazonaws.com"
+    require_tls = true
+    """
+}
+
+priv fn minimal_config(allow_host: str, secret_host: str, secret_name: str) -> str {
+    """
+    [proxy]
+    http_listen = "127.0.0.1:20008"
+    https_listen = "127.0.0.1:20009"
+    [tls]
+    ca_cert = "/ca.crt"
+    ca_key = "/ca.key"
+    [metrics]
+    listen = "127.0.0.1:20010"
+    [allowlist]
+    warn = false
+    [[allowlist.rules]]
+    host = "$allow_host"
+    [[secrets]]
+    name = "$secret_name"
+    proxy_value = "dummy"
+    source = { type = "file", path = "/tmp/key", ttl = "1m" }
+    [[secrets.rules]]
+    host = "$secret_host"
+    """
+}
+
+priv fn rejects_config(text: str) -> bool {
+    try {
+        let _ = parse_config(text)?
+        false
+    } catch {
+        ConfigError { .. } => true,
+    }
+}
+
+test "example config parses and validates" {
+    let cfg: Config = parse_config(example_config())?
+    assert cfg.proxy.http_listen == "10.250.2.1:20008"
+    assert cfg.proxy.https_listen == "10.250.2.1:20009"
+    assert cfg.proxy.max_request_body_bytes == 104_857_600u64
+    assert cfg.proxy.upstream_response_header_timeout_ms == 600_000u64
+    assert cfg.proxy.upstream_deny_cidrs.len() == 9u64
+    assert cfg.tls.ca_cert == "/run/credentials/heme-proxy-anymind.service/ca.crt"
+    assert cfg.tls.ca_key == "/run/credentials/heme-proxy-anymind.service/ca.key"
+    assert cfg.tls.leaf_expiry_hours == 72u64
+    assert cfg.metrics.listen == "127.0.0.1:20010"
+    assert cfg.log.level == "info"
+    assert cfg.allowlist.warn
+    assert cfg.allowlist.rules.len() == 4u64
+    assert cfg.allowlist.rules[0].host == "openrouter.ai"
+    assert cfg.allowlist.rules[0].paths.len() == 1u64
+    assert cfg.allowlist.rules[0].paths[0] == "/api/v1/*"
+    assert cfg.allowlist.rules[1].host == "*.googleapis.com"
+    assert cfg.allowlist.rules[1].methods.len() == 0u64
+    assert cfg.allowlist.rules[2].methods[0] == "POST"
+    assert cfg.allowlist.rules[2].paths[0] == "/token"
+    assert cfg.secrets.len() == 1u64
+    let sec: SecretConfig = cfg.secrets[0]
+    assert sec.name == "openrouter"
+    assert sec.proxy_value == "iron-proxy-dummy-openrouter-key"
+    assert sec.match_headers.len() == 1u64
+    assert sec.match_headers[0] == "Authorization"
+    assert sec.require
+    match sec.source {
+        .File { path, ttl_ms } => {
+            assert path == "/run/credentials/heme-proxy-anymind.service/openrouter-api-key"
+            assert ttl_ms == 60_000u64
+        }
+    }
+    assert sec.rules.len() == 1u64
+    assert sec.rules[0].require_tls
+    assert cfg.gcp_auth.len() == 1u64
+    assert cfg.gcp_auth[0].adc_path == "/run/credentials/heme-proxy-anymind.service/gcp-adc.json"
+    assert cfg.gcp_auth[0].scopes.len() == 1u64
+    assert cfg.gcp_auth[0].rules[0].host == "*.googleapis.com"
+    assert cfg.aws_auth.len() == 1u64
+    assert cfg.aws_auth[0].account_id == "123456789012"
+    assert cfg.aws_auth[0].role_name == "DeveloperAccess"
+    assert cfg.aws_auth[0].rules[0].require_tls
+}
+
+test "example config round-trips through toml formatter" {
+    let original: str = example_config()
+    let formatted: str = toml.format(original)?
+    let a: Config = parse_config(original)?
+    let b: Config = parse_config(formatted)?
+    assert a == b
+}
+
+test "duration parsing accepts ms, s, m and h" {
+    assert parse_duration_ms("500ms") == Option.Some(500u64)
+    assert parse_duration_ms("30s") == Option.Some(30_000u64)
+    assert parse_duration_ms("1m") == Option.Some(60_000u64)
+    assert parse_duration_ms("2h") == Option.Some(7_200_000u64)
+    assert parse_duration_ms("") == Option.None
+    assert parse_duration_ms("m") == Option.None
+    assert parse_duration_ms("0s") == Option.None
+    assert parse_duration_ms("1x") == Option.None
+    assert parse_duration_ms("-1s") == Option.None
+}
+
+test "invalid configs are rejected" {
+    let base: str = example_config()
+    assert rejects_config("")
+    assert rejects_config(std.text.replace(base, "ca_cert = \"/run/credentials/heme-proxy-anymind.service/ca.crt\"", ""))
+    assert rejects_config(std.text.replace(base, "http_listen  = \"10.250.2.1:20008\"", "http_listen = \"10.250.2.1:99999\""))
+    assert rejects_config(std.text.replace(base, "http_listen  = \"10.250.2.1:20008\"", "http_listen = \"10.250.2.1:0\""))
+    assert rejects_config(std.text.replace(base, "level = \"info\"", "level = \"loud\""))
+    assert rejects_config(std.text.replace(base, "ttl = \"1m\"", "ttl = \"1x\""))
+    assert rejects_config(std.text.replace(base, "type = \"file\"", "type = \"vault\""))
+    assert rejects_config(std.text.replace(base, "[tls]", "typo = 1\n[tls]"))
+    assert rejects_config(std.text.replace(base, "warn = true", "warn = true\nsurprise = 1"))
+    assert rejects_config(std.text.replace(base, "proxy_value = \"iron-proxy-dummy-openrouter-key\"", "proxy_value = \"\""))
+    assert rejects_config(minimal_config("openrouter.ai", "evil.test", "swap"))
+    assert rejects_config(minimal_config("*.googleapis.com", "googleapis.com.evil.test", "swap"))
+    assert rejects_config(minimal_config("openrouter.ai", "openrouter.ai", ""))
+}
+
+test "duplicate secret names are rejected" {
+    let text: str = """
+    [proxy]
+    http_listen = "127.0.0.1:20008"
+    https_listen = "127.0.0.1:20009"
+    [tls]
+    ca_cert = "/ca.crt"
+    ca_key = "/ca.key"
+    [metrics]
+    listen = "127.0.0.1:20010"
+    [[allowlist.rules]]
+    host = "openrouter.ai"
+    [[secrets]]
+    name = "dup"
+    proxy_value = "dummy"
+    source = { type = "file", path = "/tmp/key", ttl = "1m" }
+    [[secrets]]
+    name = "dup"
+    proxy_value = "dummy2"
+    source = { type = "file", path = "/tmp/key2", ttl = "1m" }
+    """
+    assert rejects_config(text)
+}
+
+test "load_config checks ca files are readable" {
+    provide { std.sys.MemFs } {
+        let cfg_text: str = minimal_config("openrouter.ai", "openrouter.ai", "swap")
+        std.sys.Fs.write("/config.toml", std.bytes.of_str(cfg_text))?
+        std.sys.Fs.write("/ca.crt", std.bytes.of_str("cert"))?
+        std.sys.Fs.write("/ca.key", std.bytes.of_str("key"))?
+        let cfg: Config = load_config("/config.toml")?
+        assert cfg.secrets.len() == 1u64
+        std.sys.Fs.remove("/ca.key")?
+        let bad: bool = try {
+            let _ = load_config("/config.toml")?
+            false
+        } catch {
+            ConfigError { .. } => true,
+        }
+        assert bad
+    }
+}
+
+test "allowlist coverage laws over random hosts" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let labels: [str] = ["a", "api", "www", "oauth2", "cdn"]
+    let domains: [str] = ["example.com", "googleapis.com", "amazonaws.com", "openrouter.ai"]
+    for _ in 0..12 {
+        let l: str = labels[rng.below(5u64)].clone()
+        let d: str = domains[rng.below(4u64)].clone()
+        let allow: str = "*.$d"
+        let covered: str = "$l.$d"
+        let uncovered: str = "$l.evil.test"
+        let ok: Config = parse_config(minimal_config(allow, covered, "swap"))?
+        assert ok.allowlist.rules[0].host == allow
+        assert rejects_config(minimal_config(allow, uncovered, "swap"))
+        assert rejects_config(minimal_config(covered, "$covered.evil.test", "swap"))
+    }
+    assert cfg_true(parse_config(minimal_config("*", "anything.test", "swap"))?)
+}
+
+priv fn cfg_true(cfg: Config) -> bool {
+    cfg.allowlist.rules.len() == 1u64
+}
