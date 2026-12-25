@@ -1,0 +1,59 @@
+namespace heme_proxy;
+
+/// Fresh P-256 scalar (valid, non-zero, below the curve order).
+pub fn random_p256_scalar() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    loop {
+        let raw: Vec<u8> = std.sys.Random.bytes(32)?
+        if raw.len() == 32 {
+            let key: [u8; 32] = tls.array32(raw.view_of())
+            if tls.p256_scalar_valid(key) { break key }
+        }
+    }
+}
+
+/// Fresh 16-byte certificate serial.
+pub fn random_serial() -> [u8; 16] needs { std.sys.Random } fails { std.os.Errno } {
+    loop {
+        let raw: Vec<u8> = std.sys.Random.bytes(16)?
+        if raw.len() == 16 {
+            let out: [u8; 16] = [0; 16]
+            for i in 0..16 { out[i] = raw[i] }
+            break out
+        }
+    }
+}
+
+pub struct GeneratedCa {
+    pub cert_der: Vec<u8>
+    pub cert_pem: Vec<u8>
+    pub key: [u8; 32]
+    pub key_pem: Vec<u8>
+}
+
+pub struct GeneratedLeaf {
+    pub chain_pem: Vec<u8>
+    pub key_pem: Vec<u8>
+}
+
+/// Self-signed P-256 CA in DER and PEM, with the raw key and its PKCS#8 PEM.
+pub fn generate_ca(common_name: str, validity: tls.CertValidity) -> GeneratedCa needs { std.sys.Random } fails { std.os.Errno, tls.CertWriteError } {
+    let key: [u8; 32] = random_p256_scalar()?
+    let serial: [u8; 16] = random_serial()?
+    let cert_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority { common_name: common_name.clone(), key, serial, validity })?
+    let cert_pem: Vec<u8> = tls.cert_pem(cert_der.view_of())
+    let key_pem: Vec<u8> = tls.p256_pkcs8_pem(key)?
+    GeneratedCa { cert_der, cert_pem, key, key_pem }
+}
+
+/// Leaf certificate for `host`, chained to the CA (leaf PEM + CA PEM), plus its PKCS#8 key PEM.
+pub fn leaf_for(host: str, validity: tls.CertValidity, ca_der: [u8], ca_key: [u8; 32]) -> GeneratedLeaf needs { std.sys.Random } fails { std.os.Errno, tls.CertWriteError } {
+    let leaf_key: [u8; 32] = random_p256_scalar()?
+    defer std.crypto.Wipe.wipe_in_place(mut leaf_key)
+    let serial: [u8; 16] = random_serial()?
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(host, validity, ca_der, ca_key, leaf_key, serial)?
+    let key_pem: Vec<u8> = tls.p256_pkcs8_pem(leaf_key)?
+    let chain: Vec<u8> = []
+    chain.push_bytes(tls.cert_pem(leaf_der.view_of()))
+    chain.push_bytes(tls.cert_pem(ca_der))
+    GeneratedLeaf { chain_pem: chain, key_pem: key_pem }
+}

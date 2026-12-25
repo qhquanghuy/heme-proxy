@@ -1,0 +1,93 @@
+namespace heme_proxy;
+
+priv fn base_validity() -> tls.CertValidity needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    tls.CertValidity { not_before: std.time.add(now, std.time.seconds(-3600)) ?? now, not_after: std.time.add(now, std.time.seconds(72 * 3600)) ?? now }
+}
+
+/// Split every PEM block out of `pem` by the given label, decoded to DER.
+priv fn pem_blocks(pem: [u8], label: str) -> Vec<Vec<u8>> {
+    let text: str = std.text.from_utf8_slice(pem) ?? ""
+    let begin = "-----BEGIN $label-----"
+    let end = "-----END $label-----"
+    let out: Vec<Vec<u8>> = []
+    let acc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let inside: bool = false
+    for line in text.lines() {
+        if line.starts_with(begin) {
+            acc.clear()
+            inside = true
+        } else if line.starts_with(end) {
+            out.push(std.enc.base64_decode_vec(acc.view_of(), std.enc.Base64.Standard) ?? [])
+            inside = false
+        } else if inside {
+            acc.push_str(line.trim())
+        }
+    }
+    out
+}
+
+priv fn verify_chain(host: str, ca_der: [u8], leaf_der: [u8], now: std.time.Timestamp) -> tls.Verified fails { tls.CertRejected, tls.BadServerName } {
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der)?
+    let src: std.bytes.Bytes = std.bytes.Bytes.new()
+    src.push_bytes(leaf_der)
+    src.push_bytes(ca_der)
+    let spans: Vec<std.bytes.Span> = [
+        std.bytes.Span { off: 0, len: leaf_der.len().to_u32() },
+        std.bytes.Span { off: leaf_der.len().to_u32(), len: ca_der.len().to_u32() },
+    ]
+    tls.verify_server_chain(roots, src.view_of(), spans, tls.ServerName.parse(host)?, now)?
+}
+
+test "generated CA and leaf verify for a host" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let now = std.sys.Clock.wall()
+        let validity = base_validity()
+        let ca = generate_ca("heme-proxy CA", validity)?
+        let leaf = leaf_for("localhost", validity, ca.cert_der.view_of(), ca.key)?
+        let leaf_blocks = pem_blocks(leaf.chain_pem.view_of(), "CERTIFICATE")
+        assert leaf_blocks.len() == 2
+        let verified = verify_chain("localhost", ca.cert_der.view_of(), leaf_blocks[0].view_of(), now)?
+        assert verified.chain_len == 1
+        // The key PEM loads as a server identity, and the chain matches it.
+        let id = tls.ServerIdentity.from_pem(leaf.chain_pem.view_of(), leaf.key_pem.view_of(), ["localhost"])?
+        id.wipe()
+    }
+}
+
+test "leaf verification rejects another host" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let now = std.sys.Clock.wall()
+        let validity = base_validity()
+        let ca = generate_ca("heme-proxy CA", validity)?
+        let leaf = leaf_for("localhost", validity, ca.cert_der.view_of(), ca.key)?
+        let leaf_blocks = pem_blocks(leaf.chain_pem.view_of(), "CERTIFICATE")
+        let rejected: bool = try {
+            let _ = verify_chain("evil.test", ca.cert_der.view_of(), leaf_blocks[0].view_of(), now)?
+            false
+        } catch {
+            tls.CertRejected { fault, .. } => fault == tls.CertError.NameMismatch
+            tls.BadServerName { .. } => false
+        }
+        assert rejected
+    }
+}
+
+test "leaves for random hosts verify against one CA" (seed: u64) {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let now = std.sys.Clock.wall()
+        let validity = base_validity()
+        let ca = generate_ca("heme-proxy CA", validity)?
+        let rng: std.rand.Rng = std.rand.seeded(seed)
+        let labels = ["api", "www", "cdn", "openrouter", "oauth2"]
+        for i in 0..4 {
+            let a: str = labels[rng.below(5)].clone()
+            let host: str = "$a$i.heme.test"
+            let leaf = leaf_for(host, validity, ca.cert_der.view_of(), ca.key)?
+            let blocks = pem_blocks(leaf.chain_pem.view_of(), "CERTIFICATE")
+            let verified = verify_chain(host, ca.cert_der.view_of(), blocks[0].view_of(), now)?
+            assert verified.chain_len == 1
+        }
+    }
+}

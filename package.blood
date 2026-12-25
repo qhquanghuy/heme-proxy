@@ -11,4 +11,5 @@ Package {
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

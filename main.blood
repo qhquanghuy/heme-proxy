@@ -1,13 +1,324 @@
 namespace heme_proxy
 
-pub fn greet() -> str {
-    "hello from heme_proxy\n"
+priv const LISTENER_TOKEN: std.sys.Token = std.sys.Token { raw: 1u64 }
+priv const CONN_TOKEN: std.sys.Token = std.sys.Token { raw: 2u64 }
+priv const HANDSHAKE_TIMEOUT_MS: u64 = 10_000u64
+priv const HANDSHAKE_POLL_SLICE_NS: u64 = 100_000_000u64
+priv const STREAM_WAIT_NS: u64 = 5_000_000_000u64
+priv const CA_PATH: str = "/tmp/opencode/ca.crt"
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let .Some(cmd) = std.sys.Env.arg(0) else {
+        usage()
+        return 2
+    }
+    if cmd != "spike" {
+        usage()
+        return 2
+    }
+    let .Some(flag) = std.sys.Env.arg(1) else {
+        usage()
+        return 2
+    }
+    if flag != "--listen" {
+        usage()
+        return 2
+    }
+    let .Some(addr) = std.sys.Env.arg(2) else {
+        usage()
+        return 2
+    }
+    run_spike(addr)
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+priv fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: heme-proxy spike --listen 127.0.0.1:9443")
 }
 
-test "greets" {
-    assert greet() == "hello from heme_proxy\n"
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn is_retryable_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        std.sys.IoKind.WouldBlock => true,
+        std.sys.IoKind.Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn find_head_end(rx: [u8]) -> Option<u64> {
+    if rx.len < 4u64 { return Option.None }
+    let last: u64 = rx.len - 3u64
+    for i in 0..last {
+        if rx[i] == 13u8 && rx[i + 1] == 10u8 && rx[i + 2] == 13u8 && rx[i + 3] == 10u8 {
+            return Option.Some(i + 4u64)
+        }
+    }
+    Option.None
+}
+
+priv fn wait_watch(
+    mut poll: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    want: std.sys.Interest,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    try {
+        std.sys.Poll.modify_fd(mut poll, fd, CONN_TOKEN, want)?
+        let n: u64 = std.sys.Poll.wait(mut poll, mut events, Option.Some(timeout_ns))?
+        n > 0u64
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// One connection: TLS 1.3 handshake with `server`, then read one H1 request and answer it.
+priv fn serve_connection(
+    move conn: std.os.Fd,
+    server: tls.TlsServer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        }
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let seed: [u8; 32] = try {
+        random_p256_scalar()?
+    } catch {
+        std.os.Errno { .. } => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        }
+    }
+    let hs0: tls.io.Handshake = tls.io.Handshake.server(server, move conn, seed, now_ms(), HANDSHAKE_TIMEOUT_MS)
+    let open_stream: Option<tls.io.Stream> = loop (cur: tls.io.Handshake = hs0, reg: bool = false) {
+        let drive: tls.io.Drive = try {
+            tls.io.Handshake.drive(move cur, now_ms())?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("heme-proxy spike: handshake failed")
+                break Option.None
+            }
+        }
+        match move drive {
+            .Open { stream } => break Option.Some(stream),
+            .Waiting { hs: next } => {
+                let want: std.sys.Interest = if tls.io.Handshake.wants_write(next) {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let ok: bool = try {
+                    if reg {
+                        std.sys.Poll.modify_fd(mut poller, tls.io.Handshake.borrow_fd(next), CONN_TOKEN, want)?
+                    } else {
+                        std.sys.Poll.register_fd(mut poller, tls.io.Handshake.borrow_fd(next), CONN_TOKEN, want)?
+                    }
+                    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                    let _ = std.sys.Poll.wait(mut poller, mut events, Option.Some(HANDSHAKE_POLL_SLICE_NS))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !ok {
+                    tls.io.Handshake.close(move next)
+                    break Option.None
+                }
+                continue(next, true)
+            }
+        }
+    }
+    let .Some(stream) = open_stream else { return }
+    serve_http(mut poller, move stream)
+}
+
+priv fn serve_http(mut poller: std.sys.Poller, move initial: tls.io.Stream) needs { std.sys.Net, std.sys.Poll } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let (alive, head_end): (tls.io.Stream, Option<u64>) = loop (cur: tls.io.Stream = initial) {
+        if find_head_end(rx.view_of()) is Option.Some(end) {
+            break (cur, Option.Some(end))
+        }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut rx)
+        match flow {
+            tls.io.Flow.Moved { n: _ } => continue(next),
+            tls.io.Flow.Blocked => {
+                let want: std.sys.Interest = if next.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let ready: bool = wait_watch(mut poller, next.borrow_fd(), want, STREAM_WAIT_NS)
+                if !ready { break (next, Option.None) }
+                continue(next)
+            }
+            tls.io.Flow.Ended | tls.io.Flow.Failed { .. } => break (next, Option.None),
+        }
+    }
+    let .Some(end) = head_end else {
+        alive.close()
+        return
+    }
+    let head: Option<http.RequestHead> = try {
+        Option.Some(http.parse_head(rx.view_of(), end)?)
+    } catch {
+        http.Rejected { .. } => Option.None
+    }
+    let .Some(parsed) = head else {
+        alive.close()
+        return
+    }
+    let path: str = http.path(rx.view_of(), parsed).clone()
+    let body: str = "{\"ok\":true,\"path\":\"$path\"}"
+    let response: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let payload: Vec<u8> = std.bytes.of_str(response)
+    let (ready_stream, wrote): (tls.io.Stream, bool) = loop (cur: tls.io.Stream = alive, off: u64 = 0u64) {
+        if off >= payload.len() { break (cur, true) }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(payload[off..])
+        match flow {
+            tls.io.Flow.Moved { n } => {
+                if n == 0u64 { break (next, false) }
+                continue(next, off + n)
+            }
+            tls.io.Flow.Blocked => {
+                let ready: bool = wait_watch(mut poller, next.borrow_fd(), std.sys.Interest.of(.Writable), STREAM_WAIT_NS)
+                if !ready { break (next, false) }
+                continue(next, off)
+            }
+            tls.io.Flow.Ended | tls.io.Flow.Failed { .. } => break (next, false),
+        }
+    }
+    if !wrote {
+        ready_stream.close()
+        return
+    }
+    let sd0: tls.io.Shutdown = ready_stream.shutdown_write()
+    loop (sd: tls.io.Shutdown = sd0) {
+        match move sd {
+            tls.io.Shutdown.Done | tls.io.Shutdown.Failed { .. } => break,
+            tls.io.Shutdown.Pending { closing } => {
+                let ready: bool = wait_watch(mut poller, closing.borrow(), std.sys.Interest.of(.Writable), STREAM_WAIT_NS)
+                if !ready {
+                    closing.close()
+                    break
+                }
+                continue(closing.finish())
+            }
+        }
+    }
+}
+
+priv fn run_spike(addr: str) -> u8 needs { std.sys.Host } {
+    let sock_addr: std.sys.SocketAddr = std.sys.SocketAddr.parse(addr) catch {
+        _ => {
+            std.sys.Stdio.eprintln("heme-proxy spike: bad listen address: $addr")
+            return 2
+        }
+    }
+    let now = std.sys.Clock.wall()
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.add(now, std.time.seconds(-3600)) ?? now,
+        not_after: std.time.add(now, std.time.seconds(72 * 3600)) ?? now,
+    }
+    let ca: GeneratedCa = generate_ca("heme-proxy CA", validity) catch {
+        _ => {
+            std.sys.Stdio.eprintln("heme-proxy spike: CA generation failed")
+            return 1
+        }
+    }
+    let leaf: GeneratedLeaf = leaf_for("localhost", validity, ca.cert_der.view_of(), ca.key) catch {
+        _ => {
+            std.sys.Stdio.eprintln("heme-proxy spike: leaf generation failed")
+            return 1
+        }
+    }
+    std.sys.Fs.write(CA_PATH, ca.cert_pem) catch {
+        e => {
+            std.sys.Stdio.eprintln("heme-proxy spike: could not write $CA_PATH: $e")
+            return 1
+        }
+    }
+    let identity: tls.ServerIdentity = tls.ServerIdentity.from_pem(
+        leaf.chain_pem.view_of(),
+        leaf.key_pem.view_of(),
+        ["localhost"],
+    ) catch {
+        e => {
+            std.sys.Stdio.eprintln("heme-proxy spike: server identity failed: $e")
+            return 1
+        }
+    }
+    let cfg: tls.ServerConfig = tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] }
+    let server: tls.TlsServer = tls.TlsServer.from_config(move cfg) catch {
+        e => {
+            std.sys.Stdio.eprintln("heme-proxy spike: server config failed: $e")
+            return 1
+        }
+    }
+    defer tls.TlsServer.close(move server)
+    let listener: std.os.Fd = std.sys.Net.listen(sock_addr, std.sys.ListenOptions { backlog: 128 }) catch {
+        e => {
+            std.sys.Stdio.eprintln("heme-proxy spike: listen failed: $e")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        e => {
+            std.sys.Stdio.eprintln("heme-proxy spike: set_nonblocking failed: $e")
+            return 1
+        }
+    }
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Stdio.eprintln("heme-proxy spike: poll open failed: $e")
+            return 1
+        }
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), LISTENER_TOKEN, std.sys.Interest.of(.Readable)) catch {
+        e => {
+            std.sys.Stdio.eprintln("heme-proxy spike: poll register failed: $e")
+            return 1
+        }
+    }
+    std.sys.Stdio.eprintln("heme-proxy spike listening on $addr")
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    loop {
+        let _ = std.sys.Poll.wait(mut poller, mut events, Option.Some(100_000_000)) catch {
+            _ => {
+                std.sys.Stdio.eprintln("heme-proxy spike: poll wait failed")
+                return 1
+            }
+        }
+        loop {
+            let accepted: Option<std.os.Fd> = try {
+                Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+            } catch {
+                err => if is_retryable_io(err) { Option.None } else { Option.None }
+            }
+            match accepted {
+                .Some(conn) => serve_connection(move conn, server),
+                .None => break,
+            }
+        }
+    }
+}
+
+test "find_head_end locates the request head terminator" {
+    let req: Vec<u8> = std.bytes.of_str("GET /get HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert find_head_end(req.view_of()) == Option.Some(req.len())
+    assert find_head_end(std.bytes.of_str("GET / HTTP/1.1\r\n").view_of()) == Option.None
+}
+
+test "find_head_end rejects short buffers" {
+    assert find_head_end(std.bytes.of_str("").view_of()) == Option.None
+    assert find_head_end(std.bytes.of_str("\r\n\r\n").view_of()) == Option.Some(4u64)
 }
