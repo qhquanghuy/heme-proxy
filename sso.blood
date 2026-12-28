@@ -294,14 +294,29 @@ priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-priv fn read_token_file(a: AwsAuthConfig) -> Option<SsoTokenFile> needs { std.sys.Fs } {
-    let path: str = sso_token_cache_path(a.sso_cache_dir, a.sso_start_url)
+priv fn read_token_path(path: str) -> Option<SsoTokenFile> needs { std.sys.Fs } {
     let Option.Some(text) = read_text_opt(path) else { return Option.None }
     try {
         Option.Some(std.json.decode<SsoTokenFile>(text)?)
     } catch {
         std.json.Bad { .. } => Option.None,
     }
+}
+
+priv fn read_token_file(a: AwsAuthConfig) -> Option<SsoTokenFile> needs { std.sys.Fs } {
+    let primary: str = sso_token_cache_path(a.sso_cache_dir, a.sso_start_url)
+    let primary_opt: Option<SsoTokenFile> = read_token_path(primary)
+    match primary_opt {
+        Option.Some(file) => {
+            if file.access_token.len() > 0u64 || file.refresh_token.len() > 0u64 {
+                return Option.Some(file)
+            }
+        }
+        Option.None => {}
+    }
+    // AWS CLI sso-session token cache files are keyed by sha1(session_name).
+    let fallback: str = sso_token_cache_path(a.sso_cache_dir, a.session_name)
+    read_token_path(fallback)
 }
 
 priv fn read_registration_file(a: AwsAuthConfig) -> Option<SsoRegistrationFile> needs { std.sys.Fs } {
@@ -422,14 +437,25 @@ priv fn resolve_sso_token(cache: AwsCredsCache, a: AwsAuthConfig, now_ns: u64) -
         }
         Option.None => {}
     }
-    let refresh_token: str = match cached {
+    // Prefer the file's refresh token so a re-login while running takes effect; fall back to the
+    // in-memory token (which may have been rotated by an earlier refresh).
+    let refresh_candidates: Vec<str> = Vec.new()
+    if file_refresh.len() > 0u64 { refresh_candidates.push(file_refresh.clone()) }
+    match cached {
         Option.Some(item) => {
-            if item.refresh_token.len() > 0u64 { item.refresh_token.clone() } else { file_refresh.clone() }
+            if item.refresh_token.len() > 0u64 && item.refresh_token != file_refresh {
+                refresh_candidates.push(item.refresh_token.clone())
+            }
         }
-        Option.None => file_refresh.clone(),
+        Option.None => {}
     }
-    if refresh_token.len() == 0u64 { return Option.None }
-    refresh_sso_token(a, refresh_token, now_ns)
+    for i in 0..refresh_candidates.len() {
+        match refresh_sso_token(a, refresh_candidates[i].clone(), now_ns) {
+            Option.Some(token) => return Option.Some(token),
+            Option.None => {}
+        }
+    }
+    Option.None
 }
 
 priv fn fetch_portal_credentials(a: AwsAuthConfig, token: SsoTokenState) -> Option<AwsCredentials> needs { http.Client } {

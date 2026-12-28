@@ -151,6 +151,32 @@ test "sigv4 resign always replaces credentials and signs session tokens" {
     assert first.authorization != second.authorization
 }
 
+test "sigv4 resign preserves signed content-length on an empty-body GET" {
+    let headers: Vec<Header> = [
+        sv_header("Host", "example.amazonaws.com"),
+        sv_header("Content-Length", "0"),
+        sv_header("X-Amz-Date", "20150830T123600Z"),
+        sv_header(
+            "Authorization",
+            "AWS4-HMAC-SHA256 Credential=proxy-dummy/20150830/us-east-1/execute-api/aws4_request, SignedHeaders=content-length;host;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+        ),
+    ]
+    let Result.Ok(resigned) = resign_request(
+        "GET", "/", "", headers, Vec.new(), "ASIAKEY", "secret", "", std.time.Timestamp { ns: 0i64 }, 1024u64,
+    ) else {
+        assert false
+        return
+    }
+    assert std.text.contains(resigned.authorization, "SignedHeaders=content-length;host;x-amz-date")
+    assert std.text.contains(resigned.canonical_request, "content-length:0\n")
+    assert std.text.ends_with(resigned.canonical_request, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    let saw_length: bool = false
+    for i in 0..resigned.headers.len() {
+        if resigned.headers[i].name == "Content-Length" { saw_length = resigned.headers[i].value == "0" }
+    }
+    assert saw_length
+}
+
 test "sigv4 resign enforces payload rules and missing inputs" {
     let now: std.time.Timestamp = std.time.Timestamp { ns: 0i64 }
     let base: Vec<Header> = sv_auth_headers("host;x-amz-date")

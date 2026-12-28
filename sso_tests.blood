@@ -80,6 +80,27 @@ test "sso token file and portal fetch yield cached creds" {
     }
 }
 
+test "sso token file falls back to sha1(session_name) filename" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(S_BASE_NS.to_u64()))
+        let text: str = "{\"startUrl\":\"https://example.awsapps.com/start\",\"region\":\"ap-southeast-1\",\"accessToken\":\"tok-session\",\"expiresAt\":\"${s_rfc(S_BASE_NS + 3_600_000_000_000i64)}\"}"
+        let path: str = sso_token_cache_path("", "heme-proxy")
+        let _ = std.sys.Fs.write(path, std.bytes.of_str(text))?
+        http.ClientStubCtrl.on_get(
+            "/federation/credentials",
+            200u16,
+            s_portal_body("ASIASESSION", "secret-session", "session-session", 1_700_003_600u64 * 1000u64),
+        )
+        let a: AwsAuthConfig = s_cfg("", "", "")
+        let cache: AwsCredsCache = AwsCredsCache.new()
+        let got: Option<AwsCredentials> = resolve_aws_credentials(mut cache, a)
+        assert got is Option.Some { .. }
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let seen: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert seen[0].headers.get("x-amz-sso_bearer_token") is Option.Some { value: "tok-session" }
+    }
+}
+
 test "expired sso token refreshes via oidc before portal and caches in memory" {
     provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.nanos(S_BASE_NS.to_u64()))
@@ -113,6 +134,55 @@ test "expired sso token refreshes via oidc before portal and caches in memory" {
         let Option.Some(file_text) = read_text_opt("/e8be5486177c5b5392bd9aa76563515b29358e6e.json") else { assert false; return }
         assert std.text.contains(file_text, "tok-old")
         assert !std.text.contains(file_text, "tok-new")
+    }
+}
+
+test "fresh token file refresh token supersedes stale in-memory refresh token" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(S_BASE_NS.to_u64()))
+        s_write_token("", "tok-old", S_BASE_NS - 1_000_000_000i64, "ref-file-1")?
+        s_write_registration("", S_BASE_NS + 86_400_000_000_000i64)?
+        http.ClientStubCtrl.on_post(
+            "/token",
+            200u16,
+            "{\"accessToken\":\"tok-new\",\"expiresIn\":3600,\"refreshToken\":\"ref-mem\"}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/federation/credentials",
+            200u16,
+            s_portal_body("ASIA1", "secret-1", "session-1", 1_700_003_600u64 * 1000u64),
+        )
+        let a: AwsAuthConfig = s_cfg("", "", "")
+        let cache: AwsCredsCache = AwsCredsCache.new()
+        assert resolve_aws_credentials(mut cache, a) is Option.Some { .. }
+        let seen_first: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert seen_first[0].body == http.ClientBody.Text {
+            data: "{\"clientId\":\"cid\",\"clientSecret\":\"csecret\",\"grantType\":\"refresh_token\",\"refreshToken\":\"ref-file-1\"}",
+        }
+        // Expire both cached token and cached creds, then simulate a re-login writing a fresh file.
+        std.sys.Clock.Test.advance(std.time.nanos(3_700_000_000_000u64))
+        let later_ns: i64 = S_BASE_NS + 3_700_000_000_000i64
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        s_write_token("", "tok-old-2", later_ns - 1_000_000_000i64, "ref-file-2")?
+        let later_ms: u64 = (later_ns / 1_000_000i64).to_u64()
+        http.ClientStubCtrl.on_post(
+            "/token",
+            200u16,
+            "{\"accessToken\":\"tok-after-relogin\",\"expiresIn\":3600,\"refreshToken\":\"ref-after\"}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/federation/credentials",
+            200u16,
+            s_portal_body("ASIARELOGIN", "secret-relogin", "session-relogin", later_ms + 3_600_000u64),
+        )
+        let got: Option<AwsCredentials> = resolve_aws_credentials(mut cache, a)
+        let Option.Some(creds) = got else { assert false; return }
+        assert creds.access_key_id == "ASIARELOGIN"
+        let seen: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert seen[0].body == http.ClientBody.Text {
+            data: "{\"clientId\":\"cid\",\"clientSecret\":\"csecret\",\"grantType\":\"refresh_token\",\"refreshToken\":\"ref-file-2\"}",
+        }
     }
 }
 

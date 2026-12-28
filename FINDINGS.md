@@ -90,9 +90,9 @@
 - Leaf validity is floored at 825 days (`effective_leaf_hours`) so long-running proxies do
   not serve expired MITM leaves; wildcard leaves include both `*.domain` and the apex
   `domain` as SANs and SNI names. `ca.key` is written atomically with mode 0600; CA key
-  material and cached secret/token values are zeroized on drop/handoff. Secret files are
-  still CRLF-trimmed to match pragmatic text-secret files (not byte-exact like
-  iron-proxy).
+  material and final cached secret/token values are zeroized on drop/handoff (transient
+  copies are noted in §9). Secret files are still CRLF-trimmed to match pragmatic
+  text-secret files (not byte-exact like iron-proxy).
 - Listener tasks report exit codes through a channel; main polls signal + exit channel,
   cancels remaining tasks when any listener exits early, and returns non-zero (e.g. a
   failed HTTPS bind no longer leaves a degraded proxy running).
@@ -117,12 +117,17 @@
   `portal.sso.<region>.amazonaws.com` endpoints. Overrides exist so local/smoke tests can
   exercise the real edge HTTP + TLS path against a fake SSO/portal server. `sso_region` is
   validated as lowercase letters/digits/hyphens.
-- `sso.blood` reads the two cache files described in the plan: `<sha1(startUrl)>.json`
-  (`accessToken`, `expiresAt`, optional `refreshToken`) and `<sha1(session_name)>.json`
+- `sso.blood` reads the cache files described in the plan: token from
+  `<sha1(startUrl)>.json` with fallback to `<sha1(session_name)>.json` (AWS CLI v2
+  `sso-session` token cache naming), and registration from `<sha1(session_name)>.json`
   (`clientId`, `clientSecret`, `expiresAt`). Extra cache-file keys are ignored by
   `std.json`. A refreshed access token is kept only in memory and is never written back.
-  Refresh requires a currently unexpired registration file (`expiresAt` RFC3339); an
-  expired token without a refresh token/registration fails closed.
+  Refresh prefers the token file's refresh token (so a re-login while the proxy is running
+  takes effect) and falls back to the in-memory refresh token if the file's exchange
+  fails. Refresh requires a currently unexpired registration file (`expiresAt` RFC3339);
+  an expired token without a refresh token/registration fails closed. The token file's
+  `startUrl`/`region` fields are parsed but not cross-checked against config; the cache
+  filename binds `startUrl`.
 - Role credentials refresh at `expiration - 5 min` (epoch-ms from the portal response).
   On any refresh/portal failure the last good credentials are reused until their actual
   expiration, then requests are rejected with 500 `aws_creds_unavailable` and audit
@@ -130,7 +135,9 @@
   OIDC refresh before the portal call (property-tested with random expiry offsets and the
   client stub). The shared cache holds its mutex only for snapshots/stores, not across
   SSO HTTP calls; concurrent misses can still duplicate a refresh/portal fetch (no
-  single-flight lock, same as GCP). Secret/token cache values are zeroized on release.
+  single-flight lock, same as GCP). Final cache values are zeroized on release, but
+  transient copies (snapshot clones, refresh request body, portal response text, and
+  `derive_signing_key` intermediates) are not all explicitly wiped.
 - `sigv4.blood` re-signs using the client's incoming `SignedHeaders` list (normalized,
   sorted), always ensuring `host`, `x-amz-date`, and (when a session token is supplied)
   `x-amz-security-token` are signed. The incoming credential scope's region/service are
@@ -138,8 +145,10 @@
   valid, otherwise `Clock.wall()` formatted as `YYYYMMDDTHHMMSSZ`). Existing
   `x-amz-security-token` headers are replaced; the client's `Authorization` is dropped.
   `x-amz-content-sha256` is preserved when present (`UNSIGNED-PAYLOAD` skips the body-size
-  cap); `STREAMING-*` payloads are rejected because aws-chunked signatures are not
-  rewritten.
+  cap); the client-supplied hash is signed as-is rather than recomputed (a lying client
+  gets an upstream 403). `STREAMING-*` payloads are rejected because aws-chunked
+  signatures are not rewritten. A signed `content-length` header is preserved through
+  re-signing (covered by an empty-body GET test; live STS also validated it).
 - Canonicalization: URI paths encode bytes per RFC3986 with uppercase `%XX` and preserve
   existing `%XX` escapes; non-S3 services normalize empty/`.`/`..` segments while S3 keeps
   the path verbatim. Queries encode keys/values and sort by encoded key then encoded value.
