@@ -163,6 +163,14 @@
   registration file, verifies the fake OIDC refresh + portal fetch and SigV4 re-sign through
   a real TLS MITM request (dummy key id gone, scope matches, session-token header and body
   forwarded, audit has `aws_auth`, AWS secrets absent from the log).
-- Live gate `aws sts get-caller-identity` against real AWS with the user's SSO session was
-  not run in this environment; it needs the user's real SSO cache/network. The local smoke
-  and stub tests cover the SSO refresh, portal fetch, and SigV4 re-signing paths.
+- Live STS gate passed on 2026-12-28 through the proxy with dummy credentials and a real
+  SSO cache: `GetCallerIdentity` returned the real account/role
+  (`508266127363` / `AWSReservedSSO_ReadOnlyAccess_...`), audit logged `aws_auth`
+  `continue` with status 200, and the proxy log contained no auth material. The gate used
+  curl `--aws-sigv4` against the regional endpoint `sts.<sso_region>.amazonaws.com`; the
+  global `sts.amazonaws.com` endpoint rejects a non-`us-east-1` credential scope, so the
+  local gate config allowlists both the global and regional STS hosts. The exact
+  `aws sts get-caller-identity` harness lives outside the repo at
+  `/home/personal/projects/heme-sso-test/run-aws-cli-gate.sh` (needs root for the
+  temporary iptables redirect) and was not run here; the curl gate proved the same live
+  STS re-signing path.
