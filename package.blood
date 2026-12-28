@@ -1,5 +1,6 @@
 Package {
     name: "heme_proxy"
+    src: "src"
     version: "0.1.0"
     entry: "heme_proxy.main"
     deps: [
