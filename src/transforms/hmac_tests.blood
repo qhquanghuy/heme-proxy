@@ -1,0 +1,323 @@
+namespace heme_proxy;
+
+priv fn tpl_webhook() -> Tpl {
+    Tpl {
+        parts: [
+            TplPart.Lit { text: "m=" },
+            TplPart.Var { name: "method" },
+            TplPart.Lit { text: "|" },
+            TplPart.Var { name: "path" },
+            TplPart.Lit { text: "|" },
+            TplPart.Var { name: "timestamp" },
+            TplPart.Lit { text: "|" },
+            TplPart.Var { name: "body_sha256" },
+        ],
+    }
+}
+
+priv fn hmac_cfg(algo: HmacAlgo, sig_enc: SignatureEncoding) -> Hmac {
+    Hmac {
+        algorithm: algo.clone(),
+        message: tpl_webhook(),
+        timestamp: HmacTimestamp { header: "x-timestamp", format: TimestampFormat.Unix },
+        signature: HmacSignature { header: "x-signature", encoding: sig_enc.clone() },
+        key: HmacKey {
+            encoding: KeyEncoding.Raw,
+            source: KeySource.Literal { text: "unused" },
+        },
+    }
+}
+
+priv fn hmac_req(headers: Vec<Header>, body: Vec<u8>) -> Req {
+    let req: Req = Req.simple("hooks.example.com", "POST", "/hook", true)
+    req.headers = headers.clone()
+    req.body = body.clone()
+    req
+}
+
+priv fn h_header(name: str, value: str) -> Header {
+    Header { name: name.clone(), value: value.clone() }
+}
+
+priv fn rf_hmac(
+    algo: HmacAlgo,
+    key_hex: str,
+    msg_hex: str,
+) -> str fails { std.Malformed } {
+    let kb: Vec<u8> = std.enc.hex_decode_vec(key_hex)?
+    let mb: Vec<u8> = std.enc.hex_decode_vec(msg_hex)?
+    compute_hmac(algo.clone(), SignatureEncoding.Hex, kb.view_of(), mb.view_of())
+}
+
+test "hmac matches RFC 4231 test cases 1 through 7 for SHA256 and SHA512" {
+    let k131: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let keys: [str] = [
+        "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+        "4a656665",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "0102030405060708090a0b0c0d0e0f10111213141516171819",
+        "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+        k131.clone(),
+        k131.clone(),
+    ]
+    let msgs: [str] = [
+        "4869205468657265",
+        "7768617420646f2079612077616e7420666f72206e6f7468696e673f",
+        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "546573742057697468205472756e636174696f6e",
+        "54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374",
+        "5468697320697320612074657374207573696e672061206c6172676572207468616e20626c6f636b2d73697a65206b657920616e642061206c6172676572207468616e20626c6f636b2d73697a6520646174612e20546865206b6579206e6565647320746f20626520686173686564206265666f7265206265696e6720757365642062792074686520484d414320616c676f726974686d2e",
+    ]
+    let want256: [str] = [
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+        "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+        "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b",
+        "a3b6167473100ee06e0c796c2955552bfa6f7c0a6a8aef8b93f860aab0cd20c5",
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+        "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
+    ]
+    let want512: [str] = [
+        "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854",
+        "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737",
+        "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb",
+        "b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd",
+        "415fad6271580a531d4179bc891d87a650188707922a4fbb36663a1eb16da008711c5b50ddd0fc235084eb9d3364a1454fb2ef67cd1d29fe6773068ea266e96b",
+        "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598",
+        "e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58",
+    ]
+    for i in 0..7 {
+        assert rf_hmac(HmacAlgo.Sha256, keys[i], msgs[i])? == want256[i]
+        assert rf_hmac(HmacAlgo.Sha512, keys[i], msgs[i])? == want512[i]
+    }
+}
+
+test "key encoding round-trips raw hex base64 and rejects malformed input" {
+    let raw: Option<Vec<u8>> = decode_hmac_key("abc", KeyEncoding.Raw)
+    let hex: Option<Vec<u8>> = decode_hmac_key("616263", KeyEncoding.Hex)
+    let b64: Option<Vec<u8>> = decode_hmac_key("YWJj", KeyEncoding.Base64)
+    let Option.Some(r) = raw else { assert false; return }
+    let Option.Some(h) = hex else { assert false; return }
+    let Option.Some(b) = b64 else { assert false; return }
+    assert std.bytes.eq(r.view_of(), h.view_of())
+    assert std.bytes.eq(r.view_of(), b.view_of())
+    assert decode_hmac_key("zz", KeyEncoding.Hex) is Option.None
+    assert decode_hmac_key("abc", KeyEncoding.Hex) is Option.None
+    assert decode_hmac_key("!!!", KeyEncoding.Base64) is Option.None
+}
+
+test "signature base64 encoding round-trips hex digest" {
+    let key: [u8] = "secret"
+    let msg: [u8] = "payload"
+    let hex_sig: str = compute_hmac(HmacAlgo.Sha256, SignatureEncoding.Hex, key, msg)
+    let b64_sig: str = compute_hmac(HmacAlgo.Sha256, SignatureEncoding.Base64, key, msg)
+    let hex_bytes: Vec<u8> = std.enc.hex_decode_vec(hex_sig)?
+    let b64_bytes: Vec<u8> = std.enc.base64_decode_vec(b64_sig, std.enc.Base64.Standard)?
+    assert std.bytes.eq(hex_bytes.view_of(), b64_bytes.view_of())
+}
+
+test "template renders method path timestamp and body_sha256" {
+    let msg: str = render_hmac_message(tpl_webhook(), "POST", "/hook", "1700000000", "abcd")
+    assert msg == "m=POST|/hook|1700000000|abcd"
+}
+
+test "apply_hmac sets replacement headers without duplicates and audits name only" {
+    let hmac: Hmac = hmac_cfg(HmacAlgo.Sha256, SignatureEncoding.Hex)
+    let body: Vec<u8> = std.bytes.of_str("hello")
+    let req: Req = hmac_req(
+        [
+            h_header("X-Timestamp", "old"),
+            h_header("X-Signature", "old"),
+            h_header("X-Other", "keep"),
+        ],
+        body.clone(),
+    )
+    let key: Vec<u8> = std.bytes.of_str("secret-key")
+    let trace: AuditTrace = AuditTrace.empty()
+    let (out, outcome): (Req, Outcome) = apply_hmac(
+        "webhook",
+        hmac,
+        key,
+        1_700_000_000u64,
+        1024u64,
+        move req,
+        mut trace,
+    )
+    assert outcome is Outcome.Continue
+    assert out.headers.len() == 3u64
+    let ts_count: u64 = 0u64
+    let sig_count: u64 = 0u64
+    let got_sig: str = ""
+    for i in 0..out.headers.len() {
+        if std.text.lower(out.headers[i].name) == "x-timestamp" {
+            ts_count = ts_count + 1u64
+            assert out.headers[i].value == "1700000000"
+        }
+        if std.text.lower(out.headers[i].name) == "x-signature" {
+            sig_count = sig_count + 1u64
+            got_sig = out.headers[i].value.clone()
+        }
+    }
+    assert ts_count == 1u64
+    assert sig_count == 1u64
+    let digest: [u8; 32] = std.crypto.sha256(body.view_of())
+    let msg: str = "m=POST|/hook|1700000000|${std.enc.hex_str(digest)}"
+    let msg_bytes: [u8] = msg
+    let key_bytes: [u8] = "secret-key"
+    let expected: str = compute_hmac(HmacAlgo.Sha256, SignatureEncoding.Hex, key_bytes, msg_bytes)
+    assert got_sig == expected
+    assert trace.records.len() == 1u64
+    assert trace.records[0].name == "webhook"
+    assert trace.records[0].action == "continue"
+    assert trace.records[0].annotations[0].value == "hmac"
+    let line: str = format_entry("hooks.example.com", "POST", "/hook", trace, 200u16, 1u64, "")
+    assert !std.text.contains(line, "secret-key")
+    assert !std.text.contains(line, got_sig)
+}
+
+test "apply_hmac adds absent headers and dedupes existing duplicates" {
+    let hmac: Hmac = hmac_cfg(HmacAlgo.Sha256, SignatureEncoding.Hex)
+    let body: Vec<u8> = std.bytes.of_str("")
+    let trace: AuditTrace = AuditTrace.empty()
+    let key: Vec<u8> = std.bytes.of_str("k")
+    let (added, outcome): (Req, Outcome) = apply_hmac(
+        "webhook",
+        hmac,
+        key,
+        1u64,
+        1024u64,
+        move hmac_req(Vec.new(), body),
+        mut trace,
+    )
+    assert outcome is Outcome.Continue
+    assert added.headers.len() == 2u64
+    assert added.headers[0].name == "x-timestamp"
+    assert added.headers[1].name == "x-signature"
+
+    let hmac2: Hmac = hmac_cfg(HmacAlgo.Sha256, SignatureEncoding.Hex)
+    let trace2: AuditTrace = AuditTrace.empty()
+    let key2: Vec<u8> = std.bytes.of_str("k")
+    let (deduped, outcome2): (Req, Outcome) = apply_hmac(
+        "webhook",
+        hmac2,
+        key2,
+        2u64,
+        1024u64,
+        move hmac_req(
+            [
+                h_header("X-Signature", "one"),
+                h_header("X-Other", "keep"),
+                h_header("X-Signature", "two"),
+            ],
+            std.bytes.of_str(""),
+        ),
+        mut trace2,
+    )
+    assert outcome2 is Outcome.Continue
+    assert deduped.headers.len() == 3u64
+    let sig_count: u64 = 0u64
+    for i in 0..deduped.headers.len() {
+        if std.text.lower(deduped.headers[i].name) == "x-signature" { sig_count = sig_count + 1u64 }
+    }
+    assert sig_count == 1u64
+}
+
+test "apply_hmac supports SHA512 base64 signatures" {
+    let hmac: Hmac = hmac_cfg(HmacAlgo.Sha512, SignatureEncoding.Base64)
+    let trace: AuditTrace = AuditTrace.empty()
+    let key: Vec<u8> = std.bytes.of_str("key512")
+    let (out, outcome): (Req, Outcome) = apply_hmac(
+        "webhook",
+        hmac,
+        key,
+        1700000000u64,
+        1024u64,
+        move hmac_req(Vec.new(), std.bytes.of_str("body")),
+        mut trace,
+    )
+    assert outcome is Outcome.Continue
+    let body_bytes: Vec<u8> = std.bytes.of_str("body")
+    let digest: [u8; 32] = std.crypto.sha256(body_bytes.view_of())
+    let msg: str = "m=POST|/hook|1700000000|${std.enc.hex_str(digest)}"
+    let msg_bytes: [u8] = msg
+    let key_bytes: [u8] = "key512"
+    let expected: str = compute_hmac(HmacAlgo.Sha512, SignatureEncoding.Base64, key_bytes, msg_bytes)
+    let mut_sig: str = ""
+    for i in 0..out.headers.len() {
+        if out.headers[i].name == "x-signature" { mut_sig = out.headers[i].value.clone() }
+    }
+    assert mut_sig == expected
+}
+
+test "apply_hmac rejects body over max_body with 413" {
+    let hmac: Hmac = hmac_cfg(HmacAlgo.Sha256, SignatureEncoding.Hex)
+    let trace: AuditTrace = AuditTrace.empty()
+    let key: Vec<u8> = std.bytes.of_str("k")
+    let req: Req = hmac_req(Vec.new(), std.bytes.of_str("0123456789"))
+    let (out, outcome): (Req, Outcome) = apply_hmac("webhook", hmac, key, 1u64, 5u64, move req, mut trace)
+    assert outcome is Outcome.Reject { status: 413u16, reason: "body_too_large" }
+    assert out.headers.len() == 0u64
+    assert trace.records[0].name == "webhook"
+    assert trace.records[0].action == "reject"
+    assert trace.records[0].annotations[0].value == "body_too_large"
+}
+
+test "hmac key cache resolves literal/file and fails closed on missing or bad encoding" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.write("/hex-key", std.bytes.of_str("616263\n"))?
+        std.sys.Fs.write("/bad-key", std.bytes.of_str("zz"))?
+        let cache: std.sync.Mutex<PutCache> = std.sync.Mutex.new<PutCache>(PutCache.new())
+        let lit: HmacKey = HmacKey {
+            encoding: KeyEncoding.Raw,
+            source: KeySource.Literal { text: "abc" },
+        }
+        assert resolve_hmac_key_cached(cache, "lit", lit) is Option.Some { .. }
+        let file_hex: HmacKey = HmacKey {
+            encoding: KeyEncoding.Hex,
+            source: KeySource.File { path: "/hex-key", ttl_ms: 86_400_000u64 },
+        }
+        let Option.Some(kb) = resolve_hmac_key_cached(cache, "file", file_hex) else { assert false; return }
+        let expected: [u8] = "abc"
+        assert std.bytes.eq(kb.view_of(), expected)
+        let missing: HmacKey = HmacKey {
+            encoding: KeyEncoding.Raw,
+            source: KeySource.File { path: "/missing-key", ttl_ms: 86_400_000u64 },
+        }
+        assert resolve_hmac_key_cached(cache, "missing", missing) is Option.None
+        let bad: HmacKey = HmacKey {
+            encoding: KeyEncoding.Hex,
+            source: KeySource.File { path: "/bad-key", ttl_ms: 86_400_000u64 },
+        }
+        assert resolve_hmac_key_cached(cache, "bad", bad) is Option.None
+        let inner: PutCache = std.sync.Mutex.into_inner<PutCache>(move cache)
+        inner.wipe()
+        assert inner.items.len() == 3u64
+        assert inner.items[1].value.len() == 0u64
+        assert !inner.items[1].has_value
+    }
+}
+
+test "hmac audit lines never contain key material" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    for _ in 0..12 {
+        let key_text: str = "key-${rng.below(1_000_000_000u64)}-${seed}"
+        let key: Vec<u8> = std.bytes.of_str(key_text)
+        let hmac: Hmac = hmac_cfg(HmacAlgo.Sha256, SignatureEncoding.Hex)
+        let trace: AuditTrace = AuditTrace.empty()
+        let (_, outcome): (Req, Outcome) = apply_hmac(
+            "webhook",
+            hmac,
+            key,
+            rng.below(2_000_000_000u64),
+            1024u64,
+            move hmac_req([h_header("X-Timestamp", "old")], std.bytes.of_str("body")),
+            mut trace,
+        )
+        assert outcome is Outcome.Continue
+        let line: str = format_entry("hooks.example.com", "POST", "/hook", trace, 200u16, 1u64, "")
+        assert !std.text.contains(line, key_text)
+        assert std.text.contains(line, "\"name\":\"webhook\"")
+        assert std.text.contains(line, "\"action\":\"hmac\"")
+    }
+}

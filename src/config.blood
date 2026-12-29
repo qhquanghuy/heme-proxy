@@ -941,8 +941,22 @@ priv fn validate_attach(attach: Attach, ctx: str) fails { ConfigError } {
         .Put { put } => {
             validate_value(put.value, "$ctx.put.source")?
         }
-        .Hmac { hmac: _ } => {
-            fail cfg_fail("$ctx.hmac: not implemented until R5")
+        .Hmac { hmac } => {
+            if std.text.lower(hmac.timestamp.header) == std.text.lower(hmac.signature.header) {
+                fail cfg_fail("$ctx.hmac: timestamp and signature headers must differ")
+            }
+            if hmac.timestamp.header.len() == 0u64 || hmac.signature.header.len() == 0u64 {
+                fail cfg_fail("$ctx.hmac: headers must not be empty")
+            }
+            match hmac.key.source {
+                .Literal { text } => {
+                    if text.len() == 0u64 { fail cfg_fail("$ctx.hmac.key: literal must not be empty") }
+                }
+                .File { path, ttl_ms } => {
+                    if path.len() == 0u64 { fail cfg_fail("$ctx.hmac.key.file: must not be empty") }
+                    if ttl_ms == 0u64 { fail cfg_fail("$ctx.hmac.key.ttl: must be > 0") }
+                }
+            }
         }
         .AwsSigV4 { creds } => match creds {
             .Sso { config } => {

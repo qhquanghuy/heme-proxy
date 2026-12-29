@@ -238,3 +238,18 @@
   already emitted gcp put entries); local check script tests client_credentials,
   refresh_token rotation, short-lived expiry/failure, GCP ADC token_uri via test CA, and
   secret/token leak checks.
+
+## R5 HMAC attach
+
+- `src/transforms/hmac.blood` implements decode_hmac_key (raw/hex/base64; malformed
+  decodes fail closed), resolve_hmac_key_cached via PutCache file TTL/last-good (wiped on
+  release) or literal, render_hmac_message ({method}/{path}/{timestamp}/{body_sha256}),
+  compute_hmac (std.crypto hmac_sha256/hmac_sha512, hex/base64), and pure apply_hmac:
+  unix seconds timestamp from Clock edge, body sha256 hex, 413 body_too_large cap,
+  timestamp+signature headers set via set_header_whole (no duplicates), audit entry name
+  + hmac action, never key material.
+- Listener Hmac branch resolves key cache; missing/undecodable -> 500
+  hmac_key_unavailable. Config validation accepts Hmac (removed R5 rejection), rejects
+  identical timestamp/signature headers. Flake: no hmac option surface yet (hand-written
+  TOML); generator unchanged for personal/anymind. Local check script validates HMAC
+  signature+timestamp against a Python oracle and checks key leaks.

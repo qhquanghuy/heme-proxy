@@ -308,7 +308,7 @@ test "example config syntax parses" {
     }
 }
 
-test "put file/literal/oauth2/gcp validate; hmac still rejected until R5" {
+test "put file/literal/oauth2/gcp and hmac validate" {
     let put_ok: str = "${minimal_header()}
 [[auth]]
 name = \"file-put\"
@@ -359,9 +359,12 @@ timestamp = { header = \"x-timestamp\", format = \"unix\" }
 signature = { header = \"x-signature\", encoding = \"hex\" }
 key = { type = \"file\", path = \"/run/key\", encoding = \"hex\" }
 "
-    assert rejects_syntax_config(hmac_only) == false
-    assert config_error_contains(hmac_only, "not implemented until R5")
-    assert config_error_contains(example_config(), "not implemented until R5")
+    let hmac_ok: Config = parse_config(hmac_only)?
+    assert hmac_ok.auths.len() == 1u64
+    let full_ok: Config = parse_config(example_config())?
+    assert full_ok.auths.len() == 6u64
+    let same_header: str = std.text.replace(hmac_only, "\"x-signature\"", "\"x-timestamp\"")
+    assert config_error_contains(same_header, "timestamp and signature headers must differ")
 }
 
 test "example config round-trips through toml formatter" {
@@ -423,6 +426,7 @@ test "invalid configs are rejected" {
     assert rejects_syntax_config(std.text.replace(base, "algorithm = \"hmac-sha256\"", "algorithm = \"hmac-sha1\""))
     assert rejects_syntax_config(std.text.replace(base, "encoding = \"hex\"", "encoding = \"bogus\""))
     assert rejects_syntax_config(std.text.replace(base, "format = \"unix\"", "format = \"rfc3339\""))
+    assert rejects_config(std.text.replace(base, "\"x-signature\"", "\"x-timestamp\""))
     assert rejects_syntax_config(std.text.replace(base, "type = \"sso\"", "type = \"static\""))
     assert rejects_config(std.text.replace(valid, "region = \"ap-southeast-1\"", "region = \"AP-SOUTHEAST-1\""))
     assert rejects_config(std.text.replace(valid, "start_url = \"https://example.awsapps.com/start\"", "start_url = \"http://example.awsapps.com/start\""))

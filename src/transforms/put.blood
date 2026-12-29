@@ -49,6 +49,18 @@ pub fn PutCache.resolve_secret_ref(
     }
 }
 
+/// Resolves an HMAC key source (literal or file, file cached with TTL/last-good).
+pub fn PutCache.resolve_key_source(
+    mut cache: PutCache,
+    cache_key: str,
+    source: KeySource,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match source {
+        .Literal { text } => Option.Some(text.clone()),
+        .File { path, ttl_ms } => resolve_file(mut cache, cache_key, path, ttl_ms),
+    }
+}
+
 /// Resolves a Put source. File sources re-read after TTL; a failed read keeps the last good
 /// value. Literal sources are returned directly. OAuth2/Gcp resolve via TokenCache instead.
 pub fn PutCache.resolve(
@@ -170,7 +182,7 @@ priv fn header_name_eq(a: str, b: str) -> bool {
     std.text.lower(a) == std.text.lower(b)
 }
 
-priv fn set_header_whole(headers: Vec<Header>, name: str, value: str) -> Vec<Header> {
+pub fn set_header_whole(headers: Vec<Header>, name: str, value: str) -> Vec<Header> {
     let out: Vec<Header> = Vec.new()
     let found: bool = false
     for i in 0..headers.len() {

@@ -247,7 +247,47 @@ priv fn run_auth_chain(
                     }
                 }
             }
-            .Hmac { .. } => {}
+            .Hmac { hmac } => {
+                let key_bytes: Option<Vec<u8>> = resolve_hmac_key_cached(
+                    put_cache,
+                    "${entry.name}|hmac_key",
+                    hmac.key.clone(),
+                )
+                match key_bytes {
+                    Option.Some(kb) => {
+                        let now_ns: i64 = std.sys.Clock.wall().ns
+                        let now_secs: u64 = if now_ns <= 0i64 {
+                            0u64
+                        } else {
+                            now_ns.to_u64() / 1_000_000_000u64
+                        }
+                        let (next, res): (Req, Outcome) = apply_hmac(
+                            entry.name.clone(),
+                            hmac.clone(),
+                            kb,
+                            now_secs,
+                            cfg.proxy.max_request_body_bytes,
+                            move current,
+                            mut trace,
+                        )
+                        current = next
+                        match res {
+                            Outcome.Continue => {}
+                            other => {
+                                outcome = other
+                                break
+                            }
+                        }
+                    }
+                    Option.None => {
+                        let annotations: Vec<Annotation> = [
+                            Annotation { key: "reason", value: "hmac_key_unavailable" },
+                        ]
+                        trace.record(entry.name.clone(), "reject", move annotations)
+                        outcome = Outcome.Reject { status: 500u16, reason: "hmac_key_unavailable" }
+                    }
+                }
+            }
         }
     }
     (current, outcome)
