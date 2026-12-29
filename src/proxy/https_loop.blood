@@ -1,0 +1,1002 @@
+namespace heme_proxy;
+
+/// Per-worker poller loop time slice so cancellation and new jobs make progress even without a wake.
+priv const LOOP_POLL_SLICE_NS: u64 = 50_000_000u64;
+
+@derive(Copy)
+priv struct LoopEvent {
+    from_client: bool
+    readable: bool
+    writable: bool
+    end: bool
+}
+
+/// One HTTPS connection parked in a worker's slab. Linear because TLS states own keys and sockets.
+priv linear enum LoopConn {
+    Sni {
+        fd: std.os.Fd
+        rx: std.bytes.Bytes
+        deadline_ms: u64
+    }
+    Handshake {
+        fd: std.os.Fd
+        hs: tls.ServerHandshake
+        rx: std.bytes.Bytes
+        tx: std.bytes.Bytes
+        tx_off: u64
+        deadline_ms: u64
+    }
+    Connecting {
+        stream: tls.io.Stream
+        up: std.os.Fd
+        deadline_ms: u64
+    }
+    Relay {
+        stream: tls.io.Stream
+        up: std.os.Fd
+        to_up: std.bytes.Bytes
+        to_up_at: u64
+        to_tls: std.bytes.Bytes
+        client_closed: bool
+        up_closed: bool
+        up_shutdown: bool
+    }
+    Closing {
+        closing: tls.io.Closing
+    }
+}
+
+priv fn loop_next_gen(cur: u32) -> u32 {
+    let g: u32 = (cur + 1u32) & 0x7fff_ffffu32
+    if g == 0u32 { 1u32 } else { g }
+}
+
+priv fn loop_token(slot: u64, gen: u32, kind: u64) -> std.sys.Token {
+    std.sys.Token { raw: (gen.to_u64() << 32u64) | ((slot & 0x7fff_ffffu64) << 1u64) | kind }
+}
+
+priv fn loop_slot_of(raw: u64) -> u64 {
+    (raw & 0xffff_ffffu64) >> 1u64
+}
+
+priv fn loop_gen_of(raw: u64) -> u32 {
+    (raw >> 32u64).to_u32()
+}
+
+priv fn loop_kind_of(raw: u64) -> u64 {
+    raw & 1u64
+}
+
+priv fn loop_interest(readable: bool, writable: bool) -> std.sys.Interest {
+    let i: std.sys.Interest = std.sys.Interest.empty()
+    if readable { i = i.with(.Readable) }
+    if writable { i = i.with(.Writable) }
+    i
+}
+
+priv fn sync_loop_fd(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    token: std.sys.Token,
+    interest: std.sys.Interest,
+    mut regs: Vec<bool>,
+    mut wants: Vec<std.sys.Interest>,
+    slot: u64,
+) needs { std.sys.Poll } {
+    let was_reg: bool = regs[slot]
+    if interest.is_empty() {
+        if was_reg {
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd)?; true } catch { std.sys.IoError { .. } => false }
+            regs[slot] = false
+            wants[slot] = std.sys.Interest.empty()
+        }
+    } else if was_reg {
+        if wants[slot] == interest { return }
+        let _ = try { std.sys.Poll.modify_fd(mut poller, fd, token, interest)?; true } catch { std.sys.IoError { .. } => false }
+        wants[slot] = interest
+    } else {
+        let ok: bool = try {
+            std.sys.Poll.register_fd(mut poller, fd, token, interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        regs[slot] = ok
+        if ok { wants[slot] = interest }
+    }
+}
+
+/// Updates poll registrations and the handshake timer for the state, consuming and returning it.
+priv fn apply_loop_interest(
+    move c: LoopConn,
+    slot: u64,
+    gen: u32,
+    mut poller: std.sys.Poller,
+    mut client_reg: Vec<bool>,
+    mut client_want: Vec<std.sys.Interest>,
+    mut up_reg: Vec<bool>,
+    mut up_want: Vec<std.sys.Interest>,
+    mut timers: std.sys.TimerHeap,
+) -> LoopConn needs { std.sys.Poll } {
+    let ctok: std.sys.Token = loop_token(slot, gen, 0u64)
+    let utok: std.sys.Token = loop_token(slot, gen, 1u64)
+    match move c {
+        LoopConn.Sni { fd, rx, deadline_ms } => {
+            sync_loop_fd(mut poller, fd.borrow(), ctok, std.sys.Interest.of(.Readable), mut client_reg, mut client_want, slot)
+            timers.set(slot, Option.Some(std.u64.saturating_mul(deadline_ms, 1_000_000u64)))
+            LoopConn.Sni { fd, rx, deadline_ms }
+        }
+        LoopConn.Handshake { fd, hs, rx, tx, tx_off, deadline_ms } => {
+            let ci: std.sys.Interest = if tx_off < tx.len() {
+                std.sys.Interest.of(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            sync_loop_fd(mut poller, fd.borrow(), ctok, ci, mut client_reg, mut client_want, slot)
+            timers.set(slot, Option.Some(std.u64.saturating_mul(deadline_ms, 1_000_000u64)))
+            LoopConn.Handshake { fd, hs, rx, tx, tx_off, deadline_ms }
+        }
+        LoopConn.Connecting { stream, up, deadline_ms } => {
+            let ci: std.sys.Interest = if stream.wants_write() {
+                std.sys.Interest.of(.Writable)
+            } else {
+                std.sys.Interest.empty()
+            }
+            sync_loop_fd(mut poller, stream.borrow_fd(), ctok, ci, mut client_reg, mut client_want, slot)
+            sync_loop_fd(mut poller, up.borrow(), utok, std.sys.Interest.of(.Writable), mut up_reg, mut up_want, slot)
+            timers.set(slot, Option.Some(std.u64.saturating_mul(deadline_ms, 1_000_000u64)))
+            LoopConn.Connecting { stream, up, deadline_ms }
+        }
+        LoopConn.Relay {
+            stream,
+            up,
+            to_up,
+            to_up_at,
+            to_tls,
+            client_closed,
+            up_closed,
+            up_shutdown,
+        } => {
+            let ci: std.sys.Interest = loop_interest(
+                !client_closed && to_up.is_empty(),
+                !to_tls.is_empty() || stream.wants_write(),
+            )
+            sync_loop_fd(mut poller, stream.borrow_fd(), ctok, ci, mut client_reg, mut client_want, slot)
+            let ui: std.sys.Interest = loop_interest(
+                !up_closed && to_tls.is_empty(),
+                to_up_at < to_up.len(),
+            )
+            sync_loop_fd(mut poller, up.borrow(), utok, ui, mut up_reg, mut up_want, slot)
+            timers.set(slot, Option.None)
+            LoopConn.Relay {
+                stream,
+                up,
+                to_up,
+                to_up_at,
+                to_tls,
+                client_closed,
+                up_closed,
+                up_shutdown,
+            }
+        }
+        LoopConn.Closing { closing } => {
+            let ci: std.sys.Interest = if closing.wants_write() {
+                std.sys.Interest.of(.Writable)
+            } else {
+                std.sys.Interest.empty()
+            }
+            sync_loop_fd(mut poller, closing.borrow(), ctok, ci, mut client_reg, mut client_want, slot)
+            up_reg[slot] = false
+            up_want[slot] = std.sys.Interest.empty()
+            timers.set(slot, Option.None)
+            LoopConn.Closing { closing }
+        }
+    }
+}
+
+priv fn close_loop_conn(move c: LoopConn) needs { std.sys.Net } {
+    match move c {
+        LoopConn.Sni { fd, .. } => std.sys.Net.close_quiet(move fd),
+        LoopConn.Handshake { fd, hs, .. } => {
+            let _ = hs.abort()
+            std.sys.Net.close_quiet(move fd)
+        }
+        LoopConn.Connecting { stream, up, .. } => {
+            stream.close()
+            std.sys.Net.close_quiet(move up)
+        }
+        LoopConn.Relay { stream, up, .. } => {
+            stream.close()
+            std.sys.Net.close_quiet(move up)
+        }
+        LoopConn.Closing { closing } => closing.close(),
+    }
+}
+
+/// Flushes `tx` from `start` without blocking; returns (offset, done, failed).
+priv fn loop_flush_bytes(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    start: u64,
+) -> (u64, bool, bool) needs { std.sys.Net } {
+    let off: u64 = start
+    let failed: bool = false
+    while off < tx.len() {
+        let res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send_from(fd, tx, off)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        match res {
+            Result.Ok(n) => {
+                if n == 0u64 {
+                    failed = true
+                    break
+                }
+                off = off + n
+            }
+            Result.Err(err) => {
+                if !is_retryable_io(err) {
+                    failed = true
+                }
+                break
+            }
+        }
+    }
+    (off, off >= tx.len(), failed)
+}
+
+priv fn drive_relay(
+    move stream: tls.io.Stream,
+    move up: std.os.Fd,
+    move to_up: std.bytes.Bytes,
+    to_up_at0: u64,
+    move to_tls: std.bytes.Bytes,
+    client_closed0: bool,
+    up_closed0: bool,
+    up_shutdown0: bool,
+) -> Option<LoopConn> needs { std.sys.Net } {
+    let to_up_at: u64 = to_up_at0
+    let client_closed: bool = client_closed0
+    let up_closed: bool = up_closed0
+    let up_shutdown: bool = up_shutdown0
+    let outcome: Option<LoopConn> = loop (cur: tls.io.Stream = stream) {
+        match cur.flush() {
+            tls.io.Flush.Failed { .. } => {
+                cur.close()
+                std.sys.Net.close_quiet(move up)
+                break Option.None
+            }
+            _ => {}
+        }
+        if to_up_at < to_up.len() {
+            match https_try_send_pending(up, to_up, mut to_up_at) {
+                RelayOp.Done => {
+                    to_up.clear()
+                    to_up_at = 0u64
+                }
+                RelayOp.Progress => {}
+                RelayOp.Blocked => {}
+                RelayOp.Failed => {
+                    cur.close()
+                    std.sys.Net.close_quiet(move up)
+                    break Option.None
+                }
+            }
+        }
+        if client_closed && to_up.is_empty() && !up_shutdown {
+            let res: Result<(), std.sys.IoError> = try {
+                std.sys.Net.shutdown_write(up)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err)
+            }
+            up_shutdown = true
+            let _ = res
+        }
+        if !up_closed && to_tls.is_empty() {
+            let got: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.recv_upto(up, mut to_tls, 16_384u64)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            match got {
+                Result.Ok(n) => if n == 0u64 { up_closed = true },
+                Result.Err(err) => if !is_retryable_io(err) { up_closed = true },
+            }
+        }
+        if up_closed && to_tls.is_empty() {
+            let sd: tls.io.Shutdown = cur.shutdown_write()
+            std.sys.Net.close_quiet(move up)
+            match move sd {
+                tls.io.Shutdown.Done | tls.io.Shutdown.Failed { .. } => break Option.None,
+                tls.io.Shutdown.Pending { closing } => break Option.Some(LoopConn.Closing { closing }),
+            }
+        }
+        if !to_tls.is_empty() {
+            let (next, op): (tls.io.Stream, RelayOp) = https_try_write_tls(cur, to_tls.view_of())
+            match op {
+                RelayOp.Done => {
+                    to_tls.clear()
+                    continue(next)
+                }
+                RelayOp.Progress => continue(next),
+                RelayOp.Failed => {
+                    next.close()
+                    std.sys.Net.close_quiet(move up)
+                    break Option.None
+                }
+                RelayOp.Blocked => {
+                    break Option.Some(LoopConn.Relay {
+                        stream: next,
+                        up,
+                        to_up,
+                        to_up_at,
+                        to_tls,
+                        client_closed,
+                        up_closed,
+                        up_shutdown,
+                    })
+                }
+            }
+        }
+        if !client_closed && to_up.is_empty() {
+            let (next, op): (tls.io.Stream, RelayOp) = https_try_read_tls(cur, mut to_up)
+            match op {
+                RelayOp.Progress => continue(next),
+                RelayOp.Done => {
+                    client_closed = true
+                    continue(next)
+                }
+                RelayOp.Failed => {
+                    next.close()
+                    std.sys.Net.close_quiet(move up)
+                    break Option.None
+                }
+                RelayOp.Blocked => {
+                    break Option.Some(LoopConn.Relay {
+                        stream: next,
+                        up,
+                        to_up,
+                        to_up_at,
+                        to_tls,
+                        client_closed,
+                        up_closed,
+                        up_shutdown,
+                    })
+                }
+            }
+        }
+        break Option.Some(LoopConn.Relay {
+            stream: cur,
+            up,
+            to_up,
+            to_up_at,
+            to_tls,
+            client_closed,
+            up_closed,
+            up_shutdown,
+        })
+    }
+    outcome
+}
+
+priv fn loop_connect_backend(
+    move stream: tls.io.Stream,
+    internal_port: u16,
+    deadline_ms: u64,
+) -> Option<LoopConn> needs { std.sys.Net } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), internal_port)
+    let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.connect_start(addr)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match started {
+        Result.Err(_) => {
+            stream.close()
+            Option.None
+        }
+        Result.Ok(v) => match move v {
+            std.os.TcpConnectStart.Connected { fd } => {
+                let to_up: std.bytes.Bytes = std.bytes.Bytes.new()
+                let to_tls: std.bytes.Bytes = std.bytes.Bytes.new()
+                drive_relay(
+                    move stream,
+                    move fd,
+                    move to_up,
+                    0u64,
+                    move to_tls,
+                    false,
+                    false,
+                    false,
+                )
+            }
+            std.os.TcpConnectStart.InProgress { fd } => Option.Some(LoopConn.Connecting {
+                stream,
+                up: move fd,
+                deadline_ms,
+            }),
+        },
+    }
+}
+
+priv fn process_handshake(
+    move fd: std.os.Fd,
+    move hs0: tls.ServerHandshake,
+    move rx_in: std.bytes.Bytes,
+    move tx_in: std.bytes.Bytes,
+    start_off: u64,
+    deadline_ms: u64,
+    internal_port: u16,
+) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock } {
+    let rx: std.bytes.Bytes = move rx_in
+    let tx: std.bytes.Bytes = move tx_in
+    let outcome: Option<LoopConn> = loop (cur_hs: tls.ServerHandshake = hs0, cur_off: u64 = start_off) {
+        if https_now_ms() >= deadline_ms {
+            let _ = cur_hs.abort()
+            std.sys.Net.close_quiet(move fd)
+            break Option.None
+        }
+        if cur_off < tx.len() {
+            let (off, done, failed): (u64, bool, bool) = loop_flush_bytes(fd, tx, cur_off)
+            cur_off = off
+            if failed {
+                let _ = cur_hs.abort()
+                std.sys.Net.close_quiet(move fd)
+                break Option.None
+            }
+            if !done {
+                break Option.Some(LoopConn.Handshake { fd, hs: cur_hs, rx, tx, tx_off: cur_off, deadline_ms })
+            }
+            tx.clear()
+            cur_off = 0u64
+        }
+        let prog: Result<tls.ServerProgress, tls.Error> = try {
+            Result.Ok(tls.ServerHandshake.step(move cur_hs, mut rx, mut tx)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        match prog {
+            Result.Err(_) => {
+                let _ = loop_flush_bytes(fd, tx, 0u64)
+                std.sys.Net.close_quiet(move fd)
+                break Option.None
+            }
+            Result.Ok(progress) => match move progress {
+                tls.ServerProgress.Established { session, peer } => {
+                    let alpn: Option<str> = peer.alpn
+                    match alpn {
+                        Option.Some(proto) => if proto != "http/1.1" {
+                            tls.Session.abort(move session)
+                            std.sys.Net.close_quiet(move fd)
+                            break Option.None
+                        },
+                        Option.None => {}
+                    }
+                    let wire: tls.io.Wire = tls.io.Wire.new(move fd)
+                    tls.io.Wire.queue_read(mut wire, rx.view_of())
+                    if tx.len() > 0u64 {
+                        tls.io.Wire.queue_write(mut wire, tx.view_of())
+                    }
+                    let stream: tls.io.Stream = tls.io.Stream.from_session(move wire, move session, alpn)
+                    break loop_connect_backend(move stream, internal_port, deadline_ms)
+                }
+                tls.ServerProgress.NeedMore { hs: next } => {
+                    let (off, done, failed): (u64, bool, bool) = loop_flush_bytes(fd, tx, 0u64)
+                    if failed {
+                        let _ = next.abort()
+                        std.sys.Net.close_quiet(move fd)
+                        break Option.None
+                    }
+                    if !done {
+                        break Option.Some(LoopConn.Handshake { fd, hs: next, rx, tx, tx_off: off, deadline_ms })
+                    }
+                    tx.clear()
+                    let got: Result<u64, std.sys.IoError> = try {
+                        Result.Ok(std.sys.Net.recv_upto(fd, mut rx, 16_384u64)?)
+                    } catch {
+                        err => Result.Err(err)
+                    }
+                    match got {
+                        Result.Ok(n) => {
+                            if n == 0u64 {
+                                let _ = next.abort()
+                                std.sys.Net.close_quiet(move fd)
+                                break Option.None
+                            }
+                            continue(next, 0u64)
+                        }
+                        Result.Err(err) => {
+                            if is_retryable_io(err) {
+                                break Option.Some(LoopConn.Handshake { fd, hs: next, rx, tx, tx_off: 0u64, deadline_ms })
+                            }
+                            let _ = next.abort()
+                            std.sys.Net.close_quiet(move fd)
+                            break Option.None
+                        }
+                    }
+                }
+            },
+        }
+    }
+    outcome
+}
+
+priv fn process_sni(
+    move fd: std.os.Fd,
+    move rx_in: std.bytes.Bytes,
+    deadline_ms: u64,
+    cfg: Config,
+    internal_port: u16,
+    ca_der: Vec<u8>,
+    ca_key: [u8; 32],
+    validity: tls.CertValidity,
+    leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
+) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let rx: std.bytes.Bytes = move rx_in
+    if https_now_ms() >= deadline_ms {
+        std.sys.Net.close_quiet(move fd)
+        return Option.None
+    }
+    let parsed: ClientHelloSni = loop {
+        match client_hello_sni(rx.view_of()) {
+            ClientHelloSni.Host { name } => break ClientHelloSni.Host { name },
+            ClientHelloSni.NoSni => break ClientHelloSni.NoSni,
+            ClientHelloSni.Invalid => break ClientHelloSni.Invalid,
+            ClientHelloSni.NeedMore => {}
+        }
+        if rx.len() >= SNI_PEEK_LIMIT {
+            break ClientHelloSni.Invalid
+        }
+        let got: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(fd, mut rx, 16_384u64)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        match got {
+            Result.Ok(n) => {
+                if n == 0u64 { break ClientHelloSni.NoSni }
+            }
+            Result.Err(err) => {
+                if is_retryable_io(err) {
+                    break ClientHelloSni.NeedMore
+                }
+                break ClientHelloSni.Invalid
+            }
+        }
+    }
+    let name: str = match parsed {
+        ClientHelloSni.Host { name } => name,
+        ClientHelloSni.NeedMore => {
+            return Option.Some(LoopConn.Sni { fd, rx, deadline_ms })
+        }
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return Option.None
+        }
+    }
+    if !https_sni_allowed(cfg.gate, name) {
+        std.sys.Net.close_quiet(move fd)
+        return Option.None
+    }
+    let now_ms: u64 = https_now_ms()
+    let cached_leaf: Option<GeneratedLeaf> = std.sync.Shared.with_mutex<LeafCache, Option<GeneratedLeaf>>(
+        leaf_cache,
+        |mut c: LeafCache| -> Option<GeneratedLeaf> { c.get(name.clone(), now_ms) },
+    )
+    let leaf: GeneratedLeaf = match cached_leaf {
+        Option.Some(l) => l,
+        Option.None => {
+            let fresh: GeneratedLeaf = leaf_for_pattern(name.clone(), validity, ca_der.view_of(), ca_key) catch {
+                CertsError { .. } => {
+                    std.sys.Net.close_quiet(move fd)
+                    return Option.None
+                }
+            }
+            let stored: GeneratedLeaf = clone_leaf(fresh)
+            std.sync.Shared.with_mutex<LeafCache, ()>(leaf_cache, |mut c: LeafCache| -> () {
+                c.put(name.clone(), stored, now_ms)
+            })
+            fresh
+        }
+    }
+    let names: Vec<str> = [name.clone()]
+    let id: tls.ServerIdentity = try {
+        tls.ServerIdentity.from_pem(leaf.chain_pem.view_of(), leaf.key_pem.view_of(), names)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return Option.None
+        }
+    }
+    let tls_cfg: tls.ServerConfig = tls.ServerConfig { identities: [id], alpn: ["http/1.1"] }
+    let srv: tls.TlsServer = try {
+        tls.TlsServer.from_config(move tls_cfg)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return Option.None
+        }
+    }
+    let seed: [u8; 32] = random_p256_scalar() catch {
+        std.os.Errno { .. } => {
+            tls.TlsServer.close(move srv)
+            std.sys.Net.close_quiet(move fd)
+            return Option.None
+        }
+    }
+    let hs0: tls.ServerHandshake = srv.handshake(seed)
+    tls.TlsServer.close(move srv)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    process_handshake(
+        move fd,
+        move hs0,
+        move rx,
+        move tx,
+        0u64,
+        deadline_ms,
+        internal_port,
+    )
+}
+
+priv fn process_connecting(
+    move stream: tls.io.Stream,
+    move up: std.os.Fd,
+    deadline_ms: u64,
+    ev: LoopEvent,
+) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock } {
+    match stream.flush() {
+        tls.io.Flush.Failed { .. } => {
+            stream.close()
+            std.sys.Net.close_quiet(move up)
+            return Option.None
+        }
+        _ => {}
+    }
+    if https_now_ms() >= deadline_ms {
+        stream.close()
+        std.sys.Net.close_quiet(move up)
+        return Option.None
+    }
+    if ev.from_client || !(ev.writable || ev.end) {
+        return Option.Some(LoopConn.Connecting { stream, up, deadline_ms })
+    }
+    let fin: Result<(), std.sys.IoError> = try {
+        std.sys.Net.connect_finish(up)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err)
+    }
+    match fin {
+        Result.Ok(_) => {
+            let to_up: std.bytes.Bytes = std.bytes.Bytes.new()
+            let to_tls: std.bytes.Bytes = std.bytes.Bytes.new()
+            return drive_relay(
+                move stream,
+                move up,
+                move to_up,
+                0u64,
+                move to_tls,
+                false,
+                false,
+                false,
+            )
+        }
+        Result.Err(err) => {
+            if is_retryable_io(err) {
+                return Option.Some(LoopConn.Connecting { stream, up, deadline_ms })
+            }
+            stream.close()
+            std.sys.Net.close_quiet(move up)
+            return Option.None
+        }
+    }
+}
+
+priv fn process_closing(
+    move closing: tls.io.Closing,
+    ev: LoopEvent,
+) -> Option<LoopConn> needs { std.sys.Net } {
+    if ev.from_client && (ev.writable || ev.end) {
+        match move closing.finish() {
+            tls.io.Shutdown.Done | tls.io.Shutdown.Failed { .. } => Option.None,
+            tls.io.Shutdown.Pending { closing: next } => Option.Some(LoopConn.Closing { closing: next }),
+        }
+    } else {
+        Option.Some(LoopConn.Closing { closing })
+    }
+}
+
+priv fn process_loop_conn(
+    move c: LoopConn,
+    ev: LoopEvent,
+    cfg: Config,
+    internal_port: u16,
+    ca_der: Vec<u8>,
+    ca_key: [u8; 32],
+    validity: tls.CertValidity,
+    leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
+) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    match move c {
+        LoopConn.Sni { fd, rx, deadline_ms } => process_sni(
+            move fd,
+            move rx,
+            deadline_ms,
+            cfg,
+            internal_port,
+            ca_der,
+            ca_key,
+            validity,
+            leaf_cache,
+        ),
+        LoopConn.Handshake { fd, hs, rx, tx, tx_off, deadline_ms } => process_handshake(
+            move fd,
+            move hs,
+            move rx,
+            move tx,
+            tx_off,
+            deadline_ms,
+            internal_port,
+        ),
+        LoopConn.Connecting { stream, up, deadline_ms } => process_connecting(
+            move stream,
+            move up,
+            deadline_ms,
+            ev,
+        ),
+        LoopConn.Relay {
+            stream,
+            up,
+            to_up,
+            to_up_at,
+            to_tls,
+            client_closed,
+            up_closed,
+            up_shutdown,
+        } => drive_relay(
+            move stream,
+            move up,
+            move to_up,
+            to_up_at,
+            move to_tls,
+            client_closed,
+            up_closed,
+            up_shutdown,
+        ),
+        LoopConn.Closing { closing } => process_closing(move closing, ev),
+    }
+}
+
+priv fn adopt_loop_conn(
+    move fd: std.os.Fd,
+    mut conns: Vec<Option<LoopConn>>,
+    mut gens: Vec<u32>,
+    mut free: Vec<u64>,
+    mut client_reg: Vec<bool>,
+    mut client_want: Vec<std.sys.Interest>,
+    mut up_reg: Vec<bool>,
+    mut up_want: Vec<std.sys.Interest>,
+    mut timers: std.sys.TimerHeap,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ms: u64 = https_now_ms() + HTTPS_HANDSHAKE_TIMEOUT_MS
+    let slot_res: Result<u64, std.NotFound> = try {
+        Result.Ok(free.pop()?)
+    } catch {
+        std.NotFound { .. } => Result.Err(std.NotFound {})
+    }
+    let slot: u64 = match slot_res {
+        Result.Ok(idx) => idx,
+        Result.Err(_) => {
+            let idx: u64 = conns.len_linear()
+            conns.push_linear(Option.None)
+            gens.push(0u32)
+            client_reg.push(false)
+            client_want.push(std.sys.Interest.empty())
+            up_reg.push(false)
+            up_want.push(std.sys.Interest.empty())
+            idx
+        }
+    }
+    let next_gen: u32 = loop_next_gen(gens[slot])
+    gens[slot] = next_gen
+    let gen: u32 = next_gen
+    let state: LoopConn = LoopConn.Sni { fd: move fd, rx: std.bytes.Bytes.new(), deadline_ms }
+    let old = std.mem.replace<Option<LoopConn>>(mut conns[slot], Option.Some(move state))
+    match move old {
+        Option.None => {}
+        Option.Some(old_conn) => close_loop_conn(move old_conn),
+    }
+    let tok: std.sys.Token = loop_token(slot, gen, 0u64)
+    let registered: bool = try {
+        if conns[slot] is Option.Some(ref_c) {
+            match ref_c {
+                LoopConn.Sni { fd: ref_fd, .. } => {
+                    std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), tok, std.sys.Interest.of(.Readable))?
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !registered {
+        let taken = std.mem.replace<Option<LoopConn>>(mut conns[slot], Option.None)
+        match move taken {
+            Option.None => {}
+            Option.Some(dead) => close_loop_conn(move dead),
+        }
+        gens[slot] = loop_next_gen(gen)
+        client_reg[slot] = false
+        client_want[slot] = std.sys.Interest.empty()
+        up_reg[slot] = false
+        up_want[slot] = std.sys.Interest.empty()
+        free.push(slot)
+        return
+    }
+    client_reg[slot] = true
+    client_want[slot] = std.sys.Interest.of(.Readable)
+    up_reg[slot] = false
+    up_want[slot] = std.sys.Interest.empty()
+    timers.set(slot, Option.Some(std.u64.saturating_mul(deadline_ms, 1_000_000u64)))
+}
+
+pub fn https_loop_worker(
+    job_ch: std.sync.Channel<std.os.Fd>,
+    wake_ch: std.sync.Channel<std.sys.Waker>,
+    cfg: Config,
+    internal_port: u16,
+    ca_der: Vec<u8>,
+    ca_key: [u8; 32],
+    validity: tls.CertValidity,
+    leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    let waker: std.sys.Waker = try {
+        poller.waker(std.sys.WAKE_TOKEN)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try std.sys.Poll.close(mut poller)
+            return 1u8
+        }
+    }
+    match wake_ch.try_send(move waker) {
+        Result.Ok(_) => {}
+        Result.Err(err) => {
+            match move err {
+                std.sync.SendError.Full { item } | std.sync.SendError.Closed { item } => item.release(),
+            }
+            let _ = try std.sys.Poll.close(mut poller)
+            return 1u8
+        }
+    }
+    let conns: Vec<Option<LoopConn>> = Vec.new_linear<Option<LoopConn>>()
+    let gens: Vec<u32> = Vec.new()
+    let free: Vec<u64> = Vec.new()
+    let client_reg: Vec<bool> = Vec.new()
+    let client_want: Vec<std.sys.Interest> = Vec.new()
+    let up_reg: Vec<bool> = Vec.new()
+    let up_want: Vec<std.sys.Interest> = Vec.new()
+    let timers: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256u64)
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        loop {
+            match job_ch.try_recv() {
+                Result.Ok(job_fd) => adopt_loop_conn(
+                    move job_fd,
+                    mut conns,
+                    mut gens,
+                    mut free,
+                    mut client_reg,
+                    mut client_want,
+                    mut up_reg,
+                    mut up_want,
+                    mut timers,
+                    mut poller,
+                ),
+                Result.Err(_) => break,
+            }
+        }
+        let _: u64 = try {
+            std.sys.Poll.wait_timers(mut poller, mut timers, mut events, Option.Some(LOOP_POLL_SLICE_NS))?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if std.tasks.scope_cancelled() { break }
+        for ei in 0..events.len() {
+            let ev: std.sys.PollEvent = events[ei]
+            if ev.token == std.sys.WAKE_TOKEN { continue }
+            match ev.token.timer_slot() {
+                Option.Some(tslot) => {
+                    if timers.take_fired(tslot) && tslot < conns.len_linear() {
+                        let taken = std.mem.replace<Option<LoopConn>>(mut conns[tslot], Option.None)
+                        match move taken {
+                            Option.None => {}
+                            Option.Some(dead) => close_loop_conn(move dead),
+                        }
+                        client_reg[tslot] = false
+                        client_want[tslot] = std.sys.Interest.empty()
+                        up_reg[tslot] = false
+                        up_want[tslot] = std.sys.Interest.empty()
+                        gens[tslot] = loop_next_gen(gens[tslot])
+                        free.push(tslot)
+                    }
+                    continue
+                }
+                Option.None => {}
+            }
+            let raw: u64 = ev.token.raw
+            let slot: u64 = loop_slot_of(raw)
+            let gen: u32 = loop_gen_of(raw)
+            let kind: u64 = loop_kind_of(raw)
+            if slot >= conns.len_linear() || gens[slot] != gen { continue }
+            if !(conns[slot] is Option.Some) { continue }
+            let taken = std.mem.replace<Option<LoopConn>>(mut conns[slot], Option.None)
+            match move taken {
+                Option.None => {}
+                Option.Some(conn) => {
+                    let lev: LoopEvent = LoopEvent {
+                        from_client: kind == 0u64,
+                        readable: ev.readable,
+                        writable: ev.writable,
+                        end: ev.hangup || ev.error,
+                    }
+                    let processed: Option<LoopConn> = process_loop_conn(
+                        move conn,
+                        lev,
+                        cfg,
+                        internal_port,
+                        ca_der,
+                        ca_key,
+                        validity,
+                        leaf_cache,
+                    )
+                    match processed {
+                        Option.None => {
+                            client_reg[slot] = false
+                            client_want[slot] = std.sys.Interest.empty()
+                            up_reg[slot] = false
+                            up_want[slot] = std.sys.Interest.empty()
+                            timers.set(slot, Option.None)
+                            gens[slot] = loop_next_gen(gens[slot])
+                            free.push(slot)
+                        }
+                        Option.Some(next) => {
+                            let synced: LoopConn = apply_loop_interest(
+                                move next,
+                                slot,
+                                gen,
+                                mut poller,
+                                mut client_reg,
+                                mut client_want,
+                                mut up_reg,
+                                mut up_want,
+                                mut timers,
+                            )
+                            let old = std.mem.replace<Option<LoopConn>>(mut conns[slot], Option.Some(move synced))
+                            match move old {
+                                Option.None => {}
+                                Option.Some(old_conn) => close_loop_conn(move old_conn),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Vec.drain_with<Option<LoopConn>>(move conns, |move item: Option<LoopConn>| {
+        match move item {
+            Option.None => {}
+            Option.Some(c) => close_loop_conn(move c),
+        }
+    })
+    let _ = try std.sys.Poll.close(mut poller)
+    0u8
+}

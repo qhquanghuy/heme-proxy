@@ -259,11 +259,15 @@
 - Added bounded LRU leaf certificate cache (`src/tls/leaf_cache.blood`, 256 entries,
   1h TTL, wiped on HTTPS server release): avoids P-256 leaf keygen/ECDSA sign/PEM
   encode per TLS connection; cache keyed by SNI host, entries cloned (~KB) on hit.
-- HTTPS MITM worker pool now scales with available Blood task width: 16–64 workers
-  (`max(16, min(64, cpus * 8))`) instead of hard-coded 16, reducing long-lived
-  streaming/TLS connection starvation while keeping bounded thread memory.
-- Each HTTPS worker opens one poller and reuses it across connections instead of
-  opening/closing an epoll fd per connection (epoll auto-removes closed fds).
-- Note: Blood 0.0.26 `PoolTasks` is OS-thread backed, and pkg/http already prefers
-  io_uring on Linux where supported; a full single/few-loop connection multiplexer
-  remains future work.
+- HTTPS MITM frontend is event-driven (`src/proxy/https_loop.blood`): 2–8 worker loops
+  (`max(2, min(8, cpus))`), each owning one poller and multiplexing many nonblocking
+  connections through SNI parsing, TLS handshake, upstream connect, relay, and graceful
+  close state machines. Accepted fds are handed to workers through a bounded channel;
+  the frontend wakes registered workers via `std.sys.Waker`. Per-connection deadlines
+  use `std.sys.TimerHeap`/`Poll.wait_timers`, and poll interest changes are deduplicated.
+- Relays use `tls.io.Stream`/`tls.ServerHandshake` directly with nonblocking connect
+  (`connect_start`/`connect_finish`) and bounded 16 KiB buffers; the backend HTTP
+  `BoundServer` remains the existing event-driven `pkg/http` reactor.
+- Note: Blood 0.0.26 `PoolTasks` is OS-thread backed, so the event-loop workers are
+  still OS threads, but each thread now serves many TLS connections instead of one;
+  pkg/http already prefers io_uring on Linux where supported.

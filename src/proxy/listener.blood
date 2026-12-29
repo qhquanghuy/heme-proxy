@@ -478,8 +478,6 @@ priv fn https_sni_allowed(cfg: GateConfig, host: str) -> bool {
     false
 }
 
-priv const HTTPS_CLIENT_TOKEN: std.sys.Token = std.sys.Token { raw: 11u64 }
-priv const HTTPS_UP_TOKEN: std.sys.Token = std.sys.Token { raw: 12u64 }
 priv const HTTPS_LISTENER_TOKEN: std.sys.Token = std.sys.Token { raw: 13u64 }
 priv const HTTPS_HANDSHAKE_TIMEOUT_MS: u64 = 10_000u64
 priv const HTTPS_POLL_SLICE_NS: u64 = 100_000_000u64
@@ -494,147 +492,6 @@ priv enum RelayOp {
 
 priv fn https_now_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000u64
-}
-
-priv fn https_wait_ns(deadline_ms: u64) -> u64 needs { std.sys.Clock } {
-    let now: u64 = https_now_ms()
-    if now >= deadline_ms { return 0u64 }
-    let left: u64 = deadline_ms - now
-    if left > 100u64 { HTTPS_POLL_SLICE_NS } else { left * 1_000_000u64 }
-}
-
-priv fn https_poll_wait(
-    mut poller: std.sys.Poller,
-    fd: std.os.BorrowedFd,
-    token: std.sys.Token,
-    interest: std.sys.Interest,
-    timeout_ns: u64,
-) -> bool needs { std.sys.Poll } {
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-    try {
-        std.sys.Poll.modify_fd(mut poller, fd, token, interest)?
-        let n: u64 = std.sys.Poll.wait(mut poller, mut events, Option.Some(timeout_ns))?
-        n > 0u64
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-priv fn https_send_tx(
-    conn: std.os.Fd,
-    tx: std.bytes.Bytes,
-    mut poller: std.sys.Poller,
-    deadline_ms: u64,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let sent: u64 = 0u64
-    while sent < tx.len() {
-        if std.tasks.scope_cancelled() { return false }
-        if https_now_ms() >= deadline_ms { return false }
-        let res: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.send_from(conn, tx, sent)?)
-        } catch {
-            err => Result.Err(err)
-        }
-        match res {
-            Result.Ok(n) => {
-                if n == 0u64 { return false }
-                sent += n
-            }
-            Result.Err(err) => {
-                if !is_retryable_io(err) { return false }
-                let slice: u64 = https_wait_ns(deadline_ms)
-                if slice == 0u64 { return false }
-                let _ = https_poll_wait(mut poller, conn.borrow(), HTTPS_CLIENT_TOKEN, std.sys.Interest.of(.Writable), slice)
-            }
-        }
-    }
-    true
-}
-
-priv fn https_handshake(
-    conn: std.os.Fd,
-    move hs0: tls.ServerHandshake,
-    mut rx: std.bytes.Bytes,
-    mut tx: std.bytes.Bytes,
-    mut poller: std.sys.Poller,
-    deadline_ms: u64,
-) -> Option<(tls.Session, Option<str>)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    loop (hs: tls.ServerHandshake = hs0) {
-        if std.tasks.scope_cancelled() {
-            let _ = hs.abort()
-            return Option.None
-        }
-        if https_now_ms() >= deadline_ms {
-            let _ = hs.abort()
-            return Option.None
-        }
-        let prog: Result<tls.ServerProgress, tls.Error> = try {
-            Result.Ok(tls.ServerHandshake.step(move hs, mut rx, mut tx)?)
-        } catch {
-            err => Result.Err(err)
-        }
-        match prog {
-            Result.Err(_) => {
-                let _ = https_send_tx(conn, tx, mut poller, deadline_ms)
-                tx.clear()
-                return Option.None
-            }
-            Result.Ok(progress) => match progress {
-                tls.ServerProgress.Established { session, peer } => {
-                    if !https_send_tx(conn, tx, mut poller, deadline_ms) {
-                        tls.Session.abort(move session)
-                        tx.clear()
-                        return Option.None
-                    }
-                    tx.clear()
-                    let alpn: Option<str> = peer.alpn
-                    match alpn {
-                        Option.Some(proto) => if proto != "http/1.1" {
-                            tls.Session.abort(move session)
-                            return Option.None
-                        },
-                        Option.None => {}
-                    }
-                    return Option.Some((session, alpn))
-                }
-                tls.ServerProgress.NeedMore { hs: next } => {
-                    if !https_send_tx(conn, tx, mut poller, deadline_ms) {
-                        let _ = next.abort()
-                        tx.clear()
-                        return Option.None
-                    }
-                    tx.clear()
-                    let got: Result<u64, std.sys.IoError> = try {
-                        Result.Ok(std.sys.Net.recv_upto(conn, mut rx, 16_384u64)?)
-                    } catch {
-                        err => Result.Err(err)
-                    }
-                    match got {
-                        Result.Ok(n) => {
-                            if n == 0u64 {
-                                let _ = next.abort()
-                                return Option.None
-                            }
-                            continue(next)
-                        }
-                        Result.Err(err) => {
-                            if is_retryable_io(err) {
-                                let slice: u64 = https_wait_ns(deadline_ms)
-                                if slice == 0u64 {
-                                    let _ = next.abort()
-                                    return Option.None
-                                }
-                                let _ = https_poll_wait(mut poller, conn.borrow(), HTTPS_CLIENT_TOKEN, std.sys.Interest.of(.Readable), slice)
-                                continue(next)
-                            }
-                            let _ = next.abort()
-                            return Option.None
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 priv fn https_try_send_pending(
@@ -683,333 +540,6 @@ priv fn https_try_read_tls(move cur: tls.io.Stream, mut out: std.bytes.Bytes) ->
     }
 }
 
-priv fn https_relay_wait(
-    stream: tls.io.Stream,
-    up: std.os.Fd,
-    mut poller: std.sys.Poller,
-    read_tls: bool,
-    write_tls: bool,
-    read_up: bool,
-    write_up: bool,
-) needs { std.sys.Poll } {
-    let tw: std.sys.Interest = if read_tls && write_tls {
-        std.sys.Interest.of(.Readable).with(.Writable)
-    } else if read_tls {
-        std.sys.Interest.of(.Readable)
-    } else if write_tls {
-        std.sys.Interest.of(.Writable)
-    } else {
-        std.sys.Interest.empty()
-    }
-    let uw: std.sys.Interest = if read_up && write_up {
-        std.sys.Interest.of(.Readable).with(.Writable)
-    } else if read_up {
-        std.sys.Interest.of(.Readable)
-    } else if write_up {
-        std.sys.Interest.of(.Writable)
-    } else {
-        std.sys.Interest.empty()
-    }
-    if tw.is_empty() && uw.is_empty() { return }
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-    try {
-        if !tw.is_empty() {
-            std.sys.Poll.modify_fd(mut poller, stream.borrow_fd(), HTTPS_CLIENT_TOKEN, tw)?
-        }
-        if !uw.is_empty() {
-            std.sys.Poll.modify_fd(mut poller, up.borrow(), HTTPS_UP_TOKEN, uw)?
-        }
-        let _ = std.sys.Poll.wait(mut poller, mut events, Option.Some(HTTPS_POLL_SLICE_NS))?
-    } catch {
-        std.sys.IoError { .. } => {}
-    }
-}
-
-priv fn https_shutdown_stream(move stream: tls.io.Stream, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let sd0: tls.io.Shutdown = stream.shutdown_write()
-    loop (sd: tls.io.Shutdown = sd0, waits: u64 = 0u64) {
-        match move sd {
-            tls.io.Shutdown.Done | tls.io.Shutdown.Failed { .. } => break,
-            tls.io.Shutdown.Pending { closing } => {
-                if std.tasks.scope_cancelled() || waits >= 50u64 {
-                    closing.close()
-                    break
-                }
-                let _ = https_poll_wait(mut poller, tls.io.Closing.borrow(closing), HTTPS_CLIENT_TOKEN, std.sys.Interest.of(.Writable), HTTPS_POLL_SLICE_NS)
-                continue(closing.finish(), waits + 1u64)
-            }
-        }
-    }
-}
-
-priv fn https_relay(move stream: tls.io.Stream, move up: std.os.Fd, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    defer std.sys.Net.close_quiet(move up)
-    let to_up: std.bytes.Bytes = std.bytes.Bytes.new()
-    let to_up_at: u64 = 0u64
-    let to_tls: std.bytes.Bytes = std.bytes.Bytes.new()
-    let client_closed: bool = false
-    let up_closed: bool = false
-    let up_shutdown: bool = false
-    let graceful: bool = true
-    let final_stream: tls.io.Stream = loop (cur: tls.io.Stream = stream) {
-        if std.tasks.scope_cancelled() {
-            graceful = false
-            break cur
-        }
-        match cur.flush() {
-            tls.io.Flush.Failed { .. } => {
-                graceful = false
-                break cur
-            }
-            _ => {}
-        }
-        if to_up_at < to_up.len() {
-            match https_try_send_pending(up, to_up, mut to_up_at) {
-                RelayOp.Done => {
-                    to_up.clear()
-                    to_up_at = 0u64
-                }
-                RelayOp.Progress => {}
-                RelayOp.Blocked => {}
-                RelayOp.Failed => {
-                    graceful = false
-                    break cur
-                }
-            }
-        }
-        if client_closed && to_up.is_empty() && !up_shutdown {
-            let res: Result<(), std.sys.IoError> = try {
-                std.sys.Net.shutdown_write(up)?
-                Result.Ok(())
-            } catch {
-                err => Result.Err(err)
-            }
-            up_shutdown = true
-            let _ = res
-        }
-        if !up_closed && to_tls.is_empty() {
-            let got: Result<u64, std.sys.IoError> = try {
-                Result.Ok(std.sys.Net.recv_upto(up, mut to_tls, 16_384u64)?)
-            } catch {
-                err => Result.Err(err)
-            }
-            match got {
-                Result.Ok(n) => if n == 0u64 { up_closed = true },
-                Result.Err(err) => if !is_retryable_io(err) { up_closed = true },
-            }
-        }
-        if up_closed && to_tls.is_empty() {
-            graceful = true
-            break cur
-        }
-        if client_closed && up_shutdown && up_closed && to_tls.is_empty() {
-            graceful = true
-            break cur
-        }
-        if !to_tls.is_empty() {
-            let (next, op): (tls.io.Stream, RelayOp) = https_try_write_tls(cur, to_tls.view_of())
-            match op {
-                RelayOp.Done => {
-                    to_tls.clear()
-                    continue(next)
-                }
-                RelayOp.Progress => continue(next),
-                RelayOp.Failed => {
-                    graceful = false
-                    break next
-                }
-                RelayOp.Blocked => {
-                    let read_tls: bool = !client_closed && to_up.is_empty()
-                    let write_up: bool = to_up_at < to_up.len()
-                    let read_up: bool = !up_closed && to_tls.is_empty()
-                    https_relay_wait(next, up, mut poller, read_tls, true, read_up, write_up)
-                    continue(next)
-                }
-            }
-        }
-        if !client_closed && to_up.is_empty() {
-            let (next, op): (tls.io.Stream, RelayOp) = https_try_read_tls(cur, mut to_up)
-            match op {
-                RelayOp.Progress => continue(next),
-                RelayOp.Done => {
-                    client_closed = true
-                    continue(next)
-                }
-                RelayOp.Failed => {
-                    graceful = false
-                    break next
-                }
-                RelayOp.Blocked => {
-                    let write_tls: bool = !to_tls.is_empty() || next.wants_write()
-                    let read_up: bool = !up_closed && to_tls.is_empty()
-                    let write_up: bool = to_up_at < to_up.len()
-                    https_relay_wait(next, up, mut poller, true, write_tls, read_up, write_up)
-                    continue(next)
-                }
-            }
-        }
-        let read_tls: bool = !client_closed && to_up.is_empty()
-        let write_tls: bool = !to_tls.is_empty() || cur.wants_write()
-        let read_up: bool = !up_closed && to_tls.is_empty()
-        let write_up: bool = to_up_at < to_up.len()
-        https_relay_wait(cur, up, mut poller, read_tls, write_tls, read_up, write_up)
-        continue(cur)
-    }
-    if graceful {
-        https_shutdown_stream(final_stream, mut poller)
-    } else {
-        final_stream.close()
-    }
-}
-
-priv fn serve_https_connection(
-    move conn: std.os.Fd,
-    cfg: Config,
-    internal_port: u16,
-    ca_der: Vec<u8>,
-    ca_key: [u8; 32],
-    validity: tls.CertValidity,
-    leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
-    mut poller: std.sys.Poller,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let reg: Result<(), std.sys.IoError> = try {
-        std.sys.Poll.register_fd(mut poller, conn.borrow(), HTTPS_CLIENT_TOKEN, std.sys.Interest.of(.Readable))?
-        Result.Ok(())
-    } catch {
-        err => Result.Err(err)
-    }
-    if reg is Result.Err(_) {
-        std.sys.Net.close_quiet(move conn)
-        return
-    }
-    let deadline: u64 = https_now_ms() + HTTPS_HANDSHAKE_TIMEOUT_MS
-    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
-    let host_opt: Option<str> = loop {
-        if std.tasks.scope_cancelled() { break Option.None }
-        if https_now_ms() >= deadline { break Option.None }
-        match client_hello_sni(rx.view_of()) {
-            ClientHelloSni.Host { name } => break Option.Some(name),
-            ClientHelloSni.NoSni => break Option.None,
-            ClientHelloSni.Invalid => break Option.None,
-            ClientHelloSni.NeedMore => {}
-        }
-        if rx.len() >= SNI_PEEK_LIMIT { break Option.None }
-        let slice: u64 = https_wait_ns(deadline)
-        if slice == 0u64 { break Option.None }
-        let _ = https_poll_wait(mut poller, conn.borrow(), HTTPS_CLIENT_TOKEN, std.sys.Interest.of(.Readable), slice)
-        let got: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.recv_upto(conn, mut rx, 16_384u64)?)
-        } catch {
-            err => Result.Err(err)
-        }
-        match got {
-            Result.Ok(n) => if n == 0u64 { break Option.None },
-            Result.Err(err) => if !is_retryable_io(err) { break Option.None },
-        }
-    }
-    let Option.Some(host) = host_opt else {
-        std.sys.Net.close_quiet(move conn)
-        return
-    }
-    if !https_sni_allowed(cfg.gate, host) {
-        std.sys.Net.close_quiet(move conn)
-        return
-    }
-    let now_ms: u64 = https_now_ms()
-    let cached_leaf: Option<GeneratedLeaf> = std.sync.Shared.with_mutex<LeafCache, Option<GeneratedLeaf>>(
-        leaf_cache,
-        |mut c: LeafCache| -> Option<GeneratedLeaf> { c.get(host.clone(), now_ms) },
-    )
-    let leaf: GeneratedLeaf = match cached_leaf {
-        Option.Some(l) => l,
-        Option.None => {
-            let fresh: GeneratedLeaf = leaf_for_pattern(host.clone(), validity, ca_der.view_of(), ca_key) catch {
-                CertsError { .. } => {
-                    std.sys.Net.close_quiet(move conn)
-                    return
-                }
-            }
-            let stored: GeneratedLeaf = clone_leaf(fresh)
-            std.sync.Shared.with_mutex<LeafCache, ()>(leaf_cache, |mut c: LeafCache| -> () {
-                c.put(host.clone(), stored, now_ms)
-            })
-            fresh
-        }
-    }
-    let names: Vec<str> = [host.clone()]
-    let id: tls.ServerIdentity = try {
-        tls.ServerIdentity.from_pem(leaf.chain_pem.view_of(), leaf.key_pem.view_of(), names)?
-    } catch {
-        _ => {
-            std.sys.Net.close_quiet(move conn)
-            return
-        }
-    }
-    let tls_cfg: tls.ServerConfig = tls.ServerConfig { identities: [id], alpn: ["http/1.1"] }
-    let srv: tls.TlsServer = try {
-        tls.TlsServer.from_config(move tls_cfg)?
-    } catch {
-        _ => {
-            std.sys.Net.close_quiet(move conn)
-            return
-        }
-    }
-    let seed: [u8; 32] = random_p256_scalar() catch {
-        std.os.Errno { .. } => {
-            tls.TlsServer.close(move srv)
-            std.sys.Net.close_quiet(move conn)
-            return
-        }
-    }
-    let hs0: tls.ServerHandshake = srv.handshake(seed)
-    tls.TlsServer.close(move srv)
-    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
-    let established: Option<(tls.Session, Option<str>)> = https_handshake(conn, hs0, mut rx, mut tx, mut poller, deadline)
-    let Option.Some((session, alpn)) = established else {
-        std.sys.Net.close_quiet(move conn)
-        return
-    }
-    let wire: tls.io.Wire = tls.io.Wire.new(move conn)
-    tls.io.Wire.queue_read(mut wire, rx.view_of())
-    let stream: tls.io.Stream = tls.io.Stream.from_session(move wire, move session, alpn)
-    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), internal_port)
-    let up_res: Result<std.os.Fd, std.sys.IoError> = try {
-        Result.Ok(std.sys.Net.connect(addr, Option.None)?)
-    } catch {
-        err => Result.Err(err)
-    }
-    let up: std.os.Fd = match up_res {
-        Result.Ok(fd) => fd,
-        Result.Err(_) => {
-            stream.close()
-            return
-        }
-    }
-    let nb: Result<(), std.sys.IoError> = try {
-        std.sys.Net.set_nonblocking(up, true)?
-        Result.Ok(())
-    } catch {
-        err => Result.Err(err)
-    }
-    if nb is Result.Err(_) {
-        std.sys.Net.close_quiet(move up)
-        stream.close()
-        return
-    }
-    let up_reg: Result<(), std.sys.IoError> = try {
-        std.sys.Poll.register_fd(mut poller, up.borrow(), HTTPS_UP_TOKEN, std.sys.Interest.of(.Readable))?
-        Result.Ok(())
-    } catch {
-        err => Result.Err(err)
-    }
-    if up_reg is Result.Err(_) {
-        std.sys.Net.close_quiet(move up)
-        stream.close()
-        return
-    }
-    https_relay(move stream, move up, mut poller)
-}
-
 priv fn run_https_backend(
     move srv: http.BoundServer,
     cfg: Config,
@@ -1040,47 +570,13 @@ priv fn run_https_backend(
     if run_res { 0u8 } else { 1u8 }
 }
 
-priv fn https_worker(
-    job_ch: std.sync.Channel<std.os.Fd>,
-    cfg: Config,
-    internal_port: u16,
-    ca_der: Vec<u8>,
-    ca_key: [u8; 32],
-    validity: tls.CertValidity,
-    leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
-) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let poller: std.sys.Poller = std.sys.Poll.open() catch {
-        std.sys.IoError { .. } => return 1u8,
-    }
-    defer {
-        let _ = try std.sys.Poll.close(mut poller)
-    }
-    loop {
-        if std.tasks.scope_cancelled() { return 0u8 }
-        match (try job_ch.recv()).ok() {
-            Option.Some(conn) => {
-                serve_https_connection(
-                    move conn,
-                    cfg,
-                    internal_port,
-                    ca_der,
-                    ca_key,
-                    validity,
-                    leaf_cache,
-                    mut poller,
-                )
-            }
-            Option.None => return 0u8,
-        }
-    }
-}
-
 priv fn run_https_front(
     cfg: Config,
     job_ch: std.sync.Channel<std.os.Fd>,
+    wake_ch: std.sync.Channel<std.sys.Waker>,
     token: std.tasks.CancelToken,
 ) -> u8 needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
+    std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks,
 } {
     let Option.Some(parts) = listen_addr_parts(cfg.proxy.https_listen) else {
         std.sys.Stdio.eprintln("heme-proxy: unsupported https_listen address")
@@ -1128,10 +624,18 @@ priv fn run_https_front(
         std.tasks.CancelToken.cancel(token)
         return 1u8
     }
+    let wakers: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+    defer Vec.drain_with<std.sys.Waker>(move wakers, |move w: std.sys.Waker| { w.release() })
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
     let code: u8 = 0u8
     loop {
         if std.tasks.scope_cancelled() { break }
+        loop {
+            match wake_ch.try_recv() {
+                Result.Ok(w) => wakers.push_linear(move w),
+                Result.Err(_) => break,
+            }
+        }
         let _ = try {
             std.sys.Poll.wait(mut poller, mut events, Option.Some(HTTPS_POLL_SLICE_NS))?
         } catch {
@@ -1147,8 +651,18 @@ priv fn run_https_front(
             }
             match accepted {
                 Result.Ok(conn) => {
+                    loop {
+                        match wake_ch.try_recv() {
+                            Result.Ok(w) => wakers.push_linear(move w),
+                            Result.Err(_) => break,
+                        }
+                    }
                     match job_ch.try_send(move conn) {
-                        Result.Ok(_) => {}
+                        Result.Ok(_) => {
+                            for wi in 0..wakers.len_linear() {
+                                wakers[wi].wake()
+                            }
+                        }
                         Result.Err(err) => match move err {
                             .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item),
                         },
@@ -1223,8 +737,12 @@ pub fn run_https_server(
     let backend_port: u16 = backend_handle.port()
     defer backend_handle.release()
     let backend_ch: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(1u64)
-    let job_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(128u64)
+    let job_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(256u64)
+    let cpus: u64 = std.tasks.Tasks.width()
+    let workers_n: u64 = std.num.max<u64>(2u64, std.num.min<u64>(8u64, cpus))
+    let wake_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new<std.sys.Waker>(workers_n)
     defer job_ch.close_drain({ move fd => std.sys.Net.close_quiet(move fd) })
+    defer wake_ch.close_drain({ move w: std.sys.Waker => w.release() })
     defer backend_ch.close_drain({ move srv => srv.close() })
     match backend_ch.try_send(move backend_srv) {
         Result.Ok(_) => {}
@@ -1237,15 +755,19 @@ pub fn run_https_server(
     )
     let run_res: bool = scope {
         let token = std.tasks.scope_token()
-        let cpus: u64 = std.tasks.Tasks.width()
-        let workers_n: u64 = std.num.max<u64>(
-            16u64,
-            std.num.min<u64>(64u64, std.u64.saturating_mul(cpus, 8u64)),
-        )
         let workers: Vec<std.tasks.Task<u8, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<u8, std.tasks.NoError>>()
         for _ in 0..workers_n {
             let w: std.tasks.Task<u8, std.tasks.NoError> = fork {
-                https_worker(job_ch, cfg, backend_port, ca_der, ca_key, validity, leaf_cache)
+                https_loop_worker(
+                    job_ch,
+                    wake_ch,
+                    cfg,
+                    backend_port,
+                    ca_der,
+                    ca_key,
+                    validity,
+                    leaf_cache,
+                )
             }
             workers.push_linear(move w)
         }
@@ -1255,7 +777,7 @@ pub fn run_https_server(
                 Result.Err(_) => 1u8,
             }
         }
-        let front_rc: u8 = run_https_front(cfg, job_ch, token)
+        let front_rc: u8 = run_https_front(cfg, job_ch, wake_ch, token)
         std.tasks.CancelToken.cancel(token)
         let backend_rc: u8 = match std.tasks.Task.join<u8, std.tasks.NoError>(move backend_task) {
             .Ok(code) => code,
