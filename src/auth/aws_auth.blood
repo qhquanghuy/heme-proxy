@@ -1,17 +1,19 @@
 namespace heme_proxy;
 
-/// Pure AWS transform: re-signs matching requests with pre-resolved SSO credentials.
-pub fn apply_aws_auth(
-    aws_cfg: Vec<AwsAuthConfig>,
+pub fn aws_creds_sso_config(creds: AwsCreds) -> AwsSsoConfig {
+    match creds {
+        .Sso { config } => config.clone(),
+    }
+}
+
+/// Pure AWS transform: re-signs a matched request with pre-resolved SSO credentials.
+pub fn apply_aws_sigv4(
     creds: Option<AwsCredentials>,
     now: std.time.Timestamp,
     max_body: u64,
     move req: Req,
     mut trace: AuditTrace,
 ) -> (Req, Outcome) {
-    let Option.Some(_) = aws_match_index(aws_cfg, req.host, req.method, req.path, req.tls) else {
-        return (req, Outcome.Continue)
-    }
     let Option.Some(c) = creds else {
         let annotations: Vec<Annotation> = [
             Annotation { key: "reason", value: "aws_creds_unavailable" },

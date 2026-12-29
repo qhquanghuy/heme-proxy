@@ -183,3 +183,23 @@
   `/home/personal/projects/heme-sso-test/run-aws-cli-gate.sh` (needs root for the
   temporary iptables redirect) and was not run here; the curl gate proved the same live
   STS re-signing path.
+
+## R1 schema + matcher + AWS port
+
+- Config now uses `[gate]` / `[[gate.rule]]` (`allow`/`stub`, default deny with `warn`)
+  and ordered `[[auth]]` entries (`put`/`hmac`/`aws_sigv4`). Old `allowlist`, `secrets`,
+  `gcp_auth`, and `aws_auth` sections are rejected as unknown keys.
+- `Match` compiles host patterns, literal-vs-glob paths, pkg/regex matchers (once at load),
+  and `access_key_ids`; request eval checks tls, host, method, key id, glob, regex.
+  Unsigned requests only match entries with empty `access_key_ids`.
+- `put` and `hmac` parse and validate their schema but are no-ops until R2/R5; `aws_sigv4`
+  Sso source and signer are ported from the old implementation. GCP/secret runtime code
+  from P1/P2 was removed with the old sections (R2/R4 re-add them under `[[auth]]`).
+- Encoding choices for fields not shown in the full example: top-level literal source is
+  `{ type = "literal", text = "..." }`; secret sub-values are a string or `{ file, ttl? }`
+  (default ttl 1m); `file` sources default ttl to 1m when omitted; HMAC key encoding
+  defaults to raw and signature encoding is required. AWS SSO overrides are `oidc_url` /
+  `portal_url`.
+- Audit transform names `allowlist` and `aws_auth` are kept for R1 log compatibility; gate
+  rejects now use reason `gate`. The flake generator emits an oauth2 stub gate rule to keep
+  the old GCP token-endpoint stub response byte-exact.

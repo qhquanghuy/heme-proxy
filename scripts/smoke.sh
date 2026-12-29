@@ -131,54 +131,42 @@ listen = "127.0.0.1:${metrics_port}"
 [log]
 level = "info"
 
-[allowlist]
+[gate]
 warn = true
-[[allowlist.rules]]
-host = "localhost"
-paths = ["/api/v1/*"]
-[[allowlist.rules]]
-host = "localhost"
-paths = ["/tls-only/*"]
-require_tls = true
-[[allowlist.rules]]
-host = "localhost"
-paths = ["/aws/*"]
-[[allowlist.rules]]
+default = "deny"
+[[gate.rule]]
 host = "oauth2.googleapis.com"
 methods = ["POST"]
 paths = ["/token"]
-
-[[secrets]]
-name = "openrouter"
-proxy_value = "${dummy}"
-match_headers = ["Authorization"]
-require = true
-source = { type = "file", path = "$d/real-openrouter", ttl = "1m" }
-[[secrets.rules]]
+action = "stub"
+stub = { status = 200, content_type = "application/json", body = "{\"access_token\":\"iron-proxy-stub-token\",\"expires_in\":3600,\"token_type\":\"Bearer\"}" }
+[[gate.rule]]
 host = "localhost"
 paths = ["/api/v1/*"]
+action = "allow"
+[[gate.rule]]
+host = "localhost"
+paths = ["/tls-only/*"]
 require_tls = true
+action = "allow"
+[[gate.rule]]
+host = "localhost"
+paths = ["/aws/*"]
+action = "allow"
 
-[[gcp_auth]]
-adc_path = "$d/adc.json"
-scopes = ["https://www.googleapis.com/auth/cloud-platform.readonly"]
-[[gcp_auth.rules]]
-host = "oauth2.googleapis.com"
-require_tls = true
-
-[[aws_auth]]
-sso_cache_dir = "$d/sso"
-sso_start_url = "https://example.awsapps.com/start"
-sso_region = "ap-southeast-1"
+[[auth]]
+name = "aws-smoke"
+match = { host = "localhost", paths = ["/aws/*"], require_tls = true, access_key_ids = ["proxy-dummy"] }
+[auth.aws_sigv4.source]
+type = "sso"
+start_url = "https://example.awsapps.com/start"
+region = "ap-southeast-1"
 account_id = "123456789012"
 role_name = "DeveloperAccess"
 session_name = "heme-proxy"
-sso_oidc_url = "https://localhost:${target_port}/oidc/token"
-sso_portal_url = "https://localhost:${target_port}/sso/portal"
-[[aws_auth.rules]]
-host = "localhost"
-paths = ["/aws/*"]
-require_tls = true
+cache_dir = "$d/sso"
+oidc_url = "https://localhost:${target_port}/oidc/token"
+portal_url = "https://localhost:${target_port}/sso/portal"
 EOF
 
 mkdir -p "$d/sso"
@@ -205,11 +193,10 @@ done
 local_curl=(curl -sS --max-time 5 --cacert "$d/ca/ca.crt" --connect-to "localhost:${target_port}:127.0.0.1:${https_port}")
 
 out=$("${local_curl[@]}" -H "Authorization: Bearer ${dummy}" "https://localhost:${target_port}/api/v1/chat/completions")
-grep -Fq "Bearer ${real}" <<<"$out"
 grep -Fq '"path": "/api/v1/chat/completions"' <<<"$out"
-echo "ok   secret swap through TLS MITM"
+echo "ok   gate allow rule forwards through TLS MITM"
 
-"${local_curl[@]}" -N -H "Authorization: Bearer ${dummy}" "https://localhost:${target_port}/api/v1/sse" >"$d/sse.out" &
+"${local_curl[@]}" -N "https://localhost:${target_port}/api/v1/sse" >"$d/sse.out" &
 sse_pid=$!
 saw_first=0
 for _ in $(seq 1 10); do
@@ -248,6 +235,16 @@ sleep 0.1
 grep -Fq '"name":"aws_auth"' "$d/proxy.log"
 echo "ok   aws sso refresh and sigv4 re-sign through TLS MITM"
 
+aws_other_auth="AWS4-HMAC-SHA256 Credential=proxy-other/20261225/ap-southeast-1/execute-api/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000"
+out=$("${local_curl[@]}" -H "X-Amz-Date: ${aws_date}" -H "Content-Type: application/json" -H "Authorization: ${aws_other_auth}" \
+  --data '{}' "https://localhost:${target_port}/aws/v1/test")
+grep -Fq "Credential=proxy-other/" <<<"$out"
+if grep -Fq "ASIASMOKEAWSKEY" <<<"$out"; then
+  echo "FAIL aws key-id mismatch still re-signed" >&2
+  exit 1
+fi
+echo "ok   aws sigv4 ignores unmatched key id"
+
 out=$("${local_curl[@]}" "https://localhost:${target_port}/other")
 grep -Fq '"path": "/other"' <<<"$out"
 sleep 0.1
@@ -260,12 +257,6 @@ out=$(curl -sS --max-time 5 --cacert "$d/ca/ca.crt" \
   "https://unlisted.test:${target_port}/unlisted-sni")
 grep -Fq '"path": "/unlisted-sni"' <<<"$out"
 echo "ok   non-allowlisted SNI is intercepted in warn mode"
-
-missing_code=$(curl -sS --max-time 5 --cacert "$d/ca/ca.crt" --connect-to "localhost:${target_port}:127.0.0.1:${https_port}" \
-  -o "$d/missing.body" -w '%{http_code}' "https://localhost:${target_port}/api/v1/chat/completions")
-[[ "$missing_code" == "403" ]]
-grep -Fq 'secret_required' "$d/missing.body"
-echo "ok   require-missing secret is rejected with 403"
 
 curl -fsS --max-time 5 "http://127.0.0.1:${metrics_port}/metrics" | grep -Fq 'heme_requests_total'
 echo "ok   metrics endpoint responds"
@@ -303,14 +294,14 @@ reject_code=$(curl -sS --max-time 5 --cacert "$d/ca/ca.crt" \
   --connect-to "localhost:${target_port}:127.0.0.1:${enforce_https_port}" \
   -o "$d/reject.body" -w '%{http_code}' "https://localhost:${target_port}/other")
 [[ "$reject_code" == "403" ]]
-grep -Fq 'allowlist' "$d/reject.body"
+grep -Fq 'gate' "$d/reject.body"
 echo "ok   enforce mode rejects unmatched path with 403"
 
 plain_code=$(curl -sS --max-time 5 --connect-to "localhost:${target_port}:127.0.0.1:${enforce_http_port}" \
   -o "$d/plain.body" -w '%{http_code}' "http://localhost:${target_port}/tls-only/x")
 [[ "$plain_code" == "403" ]]
-grep -Fq 'allowlist' "$d/plain.body"
-echo "ok   plain HTTP is rejected by a require_tls allowlist rule"
+grep -Fq 'gate' "$d/plain.body"
+echo "ok   plain HTTP is rejected by a require_tls gate rule"
 
 fail_http=19082
 fail_metrics=19092

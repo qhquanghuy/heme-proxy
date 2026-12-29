@@ -78,15 +78,50 @@ pub service Transform {
     fn apply(mut req: Req, mut trace: AuditTrace) -> Outcome;
 }
 
-/// First matching allowlist rule continues; default-deny rejects or warns when configured.
-pub fn allowlist_transform(cfg: AllowlistConfig, req: Req, mut trace: AuditTrace) -> Outcome {
-    match match_rules(cfg.rules, req.host, req.method, req.path, req.tls) {
+/// First matching gate rule allows or stubs; default-deny rejects or warns when configured.
+pub fn gate_transform(
+    cfg: GateConfig,
+    req: Req,
+    key_id: Option<str>,
+    mut trace: AuditTrace,
+) -> Outcome {
+    let matched: Option<u64> = Option.None
+    for i in 0..cfg.rules.len() {
+        if match_request(cfg.rules[i].matcher, req.host, req.method, req.path, req.tls, key_id) {
+            matched = Option.Some(i)
+            break
+        }
+    }
+    match matched {
         Option.Some(i) => {
-            let annotations: Vec<Annotation> = [
-                Annotation { key: "rule", value: "${i}" },
-            ]
-            trace.record("allowlist", "continue", move annotations)
-            Outcome.Continue
+            let action: GateAction = cfg.rules[i].action
+            match action {
+                .Allow => {
+                    let annotations: Vec<Annotation> = [
+                        Annotation { key: "rule", value: "${i}" },
+                    ]
+                    trace.record("allowlist", "continue", move annotations)
+                    Outcome.Continue
+                }
+                .Deny { reason } => {
+                    let annotations: Vec<Annotation> = [
+                        Annotation { key: "reason", value: reason.clone() },
+                    ]
+                    trace.record("allowlist", "reject", move annotations)
+                    Outcome.Reject { status: 403u16, reason: reason.clone() }
+                }
+                .Stub { status, content_type, body } => {
+                    let annotations: Vec<Annotation> = [
+                        Annotation { key: "rule", value: "${i}" },
+                    ]
+                    trace.record("allowlist", "stub", move annotations)
+                    Outcome.Stub {
+                        status,
+                        content_type: content_type.clone(),
+                        body: body.clone(),
+                    }
+                }
+            }
         }
         Option.None => {
             if cfg.warn {
@@ -95,21 +130,26 @@ pub fn allowlist_transform(cfg: AllowlistConfig, req: Req, mut trace: AuditTrace
                 ]
                 trace.record("allowlist", "warn", move annotations)
                 Outcome.Continue
+            } else if cfg.default_allow {
+                let annotations: Vec<Annotation> = [
+                    Annotation { key: "reason", value: "default_allow" },
+                ]
+                trace.record("allowlist", "continue", move annotations)
+                Outcome.Continue
             } else {
                 let annotations: Vec<Annotation> = [
                     Annotation { key: "reason", value: "no_match" },
                 ]
                 trace.record("allowlist", "reject", move annotations)
-                Outcome.Reject { status: 403u16, reason: "allowlist" }
+                Outcome.Reject { status: 403u16, reason: "gate" }
             }
         }
     }
 }
 
-/// Pure preflight: unsafe-path check, allowlist, and GCP token-endpoint stub. Runs before any
-/// credential lookup so denied or short-circuited requests never mint tokens or read secret files.
+/// Pure preflight: unsafe-path check and gate matching; rejects/stubs stop before auth.
 pub fn preflight_request(
-    allowlist_cfg: AllowlistConfig,
+    gate_cfg: GateConfig,
     move req: Req,
     mut trace: AuditTrace,
 ) -> (Req, Outcome) {
@@ -120,75 +160,21 @@ pub fn preflight_request(
         trace.record("request", "reject", move annotations)
         return (req, Outcome.Reject { status: 400u16, reason: "bad_path" })
     }
-    let allow_outcome: Outcome = allowlist_transform(allowlist_cfg, req, mut trace)
-    if allow_outcome is Outcome.Reject { .. } {
-        return (req, allow_outcome)
+    let key_id: Option<str> = incoming_sigv4_access_key(req.headers.clone())
+    let gate_outcome: Outcome = gate_transform(gate_cfg, req, key_id, mut trace)
+    match gate_outcome {
+        Outcome.Continue => (req, Outcome.Continue),
+        other => (req, other),
     }
-    match gcp_stub_outcome(req) {
-        Option.Some(stub) => {
-            let annotations: Vec<Annotation> = [
-                Annotation { key: "stubbed", value: "oauth2_token_endpoint" },
-            ]
-            trace.record("gcp_auth", "stub", move annotations)
-            return (req, stub)
-        }
-        Option.None => {}
-    }
-    (req, Outcome.Continue)
 }
 
-/// Pure credential application: GCP bearer injection, unavailable-secret rejection, and the
-/// pre-resolved secret header swaps.
-pub fn apply_credentials(
-    gcp_cfg: Vec<GcpAuthConfig>,
-    gcp_token: Option<str>,
-    swaps: Vec<SecretSwap>,
-    unavailable: Vec<str>,
-    move req: Req,
-    mut trace: AuditTrace,
-) -> (Req, Outcome) {
-    if gcp_match_index(gcp_cfg, req.host, req.method, req.path, req.tls) is Option.Some(_) {
-        match gcp_token {
-            Option.Some(token) => {
-                let updated: Vec<Header> = gcp_bearer_headers(req.headers, token)
-                req.headers = updated
-                let annotations: Vec<Annotation> = [
-                    Annotation { key: "action", value: "bearer" },
-                ]
-                trace.record("gcp_auth", "continue", move annotations)
-            }
-            Option.None => {
-                let annotations: Vec<Annotation> = [
-                    Annotation { key: "reason", value: "token_unavailable" },
-                ]
-                trace.record("gcp_auth", "reject", move annotations)
-                return (req, Outcome.Reject { status: 500u16, reason: "token_unavailable" })
-            }
-        }
-    }
-    if unavailable.len() > 0u64 {
-        let annotations: Vec<Annotation> = [
-            Annotation { key: "reason", value: "secret_unavailable" },
-        ]
-        trace.record("secrets", "reject", move annotations)
-        return (req, Outcome.Reject { status: 500u16, reason: "secret_unavailable" })
-    }
-    secrets_transform(swaps, move req, mut trace)
-}
-
-/// Pure request pipeline: preflight (path, allowlist, stub) then pre-resolved credentials.
-priv fn run_request(
-    allowlist_cfg: AllowlistConfig,
-    gcp_cfg: Vec<GcpAuthConfig>,
-    gcp_token: Option<str>,
-    swaps: Vec<SecretSwap>,
-    unavailable: Vec<str>,
-    move req: Req,
-    mut trace: AuditTrace,
-) -> (Req, Outcome) {
-    let (pre_req, pre_outcome): (Req, Outcome) = preflight_request(allowlist_cfg, move req, mut trace)
-    match pre_outcome {
-        Outcome.Continue => apply_credentials(gcp_cfg, gcp_token, swaps, unavailable, move pre_req, mut trace),
-        other => (pre_req, other),
-    }
+pub fn auth_entry_matches(
+    entry: AuthEntry,
+    host: str,
+    method: str,
+    path: str,
+    tls: bool,
+    key_id: Option<str>,
+) -> bool {
+    match_request(entry.matcher, host, method, path, tls, key_id)
 }

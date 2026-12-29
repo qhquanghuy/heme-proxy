@@ -6,38 +6,30 @@ priv fn str_vec(xs: [str]) -> Vec<str> {
     out
 }
 
-priv fn rule(host: str, methods: Vec<str>, paths: Vec<str>, require_tls: bool) -> Rule {
-    Rule {
-        host: host.clone(),
-        methods: methods.clone(),
-        paths: paths.clone(),
-        require_tls,
+priv fn gate_rule(
+    host: str,
+    methods: Vec<str>,
+    paths: Vec<str>,
+    require_tls: bool,
+) -> GateRule fails { ConfigError } {
+    GateRule {
+        matcher: compile_match(host, methods, paths, Vec.new(), require_tls, Vec.new())?,
+        action: GateAction.Allow,
     }
 }
 
-priv fn allow_config(warn: bool, rules: Vec<Rule>) -> AllowlistConfig {
-    AllowlistConfig { warn, rules: rules.clone() }
+priv fn gate_config(warn: bool, default_allow: bool, rules: Vec<GateRule>) -> GateConfig {
+    GateConfig { warn, default_allow, rules: rules.clone() }
 }
 
-priv fn run_plain(
-    cfg: AllowlistConfig,
-    move req: Req,
-    mut trace: AuditTrace,
-) -> (Req, Outcome) {
-    let gcp: Vec<GcpAuthConfig> = Vec.new()
-    let swaps: Vec<SecretSwap> = Vec.new()
-    let unavailable: Vec<str> = Vec.new()
-    run_request(cfg, gcp, Option.None, swaps, unavailable, move req, mut trace)
-}
-
-test "matching allowlist rule continues and records the rule index" {
-    let rules: Vec<Rule> = [
-        rule("openrouter.ai", str_vec(["POST"]), str_vec(["/api/v1/*"]), true),
+test "matching gate rule continues and records the rule index" {
+    let rules: Vec<GateRule> = [
+        gate_rule("openrouter.ai", str_vec(["POST"]), str_vec(["/api/v1/*"]), true)?,
     ]
-    let cfg: AllowlistConfig = allow_config(false, rules)
+    let cfg: GateConfig = gate_config(false, false, rules)
     let req: Req = Req.simple("openrouter.ai", "POST", "/api/v1/models", true)
     let trace: AuditTrace = AuditTrace.empty()
-    let (out_req, outcome): (Req, Outcome) = run_plain(cfg, move req, mut trace)
+    let (out_req, outcome): (Req, Outcome) = preflight_request(cfg, move req, mut trace)
     assert out_req.host == "openrouter.ai"
     assert outcome is Outcome.Continue
     assert trace.records.len() == 1u64
@@ -48,31 +40,31 @@ test "matching allowlist rule continues and records the rule index" {
     assert trace.records[0].annotations[0].value == "0"
 }
 
-test "first matching rule wins" {
-    let rules: Vec<Rule> = [
-        rule("*.example.com", str_vec([]), str_vec([]), false),
-        rule("api.example.com", str_vec([]), str_vec([]), false),
+test "first matching gate rule wins" {
+    let rules: Vec<GateRule> = [
+        gate_rule("*.example.com", Vec.new(), Vec.new(), false)?,
+        gate_rule("api.example.com", Vec.new(), Vec.new(), false)?,
     ]
-    let cfg: AllowlistConfig = allow_config(false, rules)
+    let cfg: GateConfig = gate_config(false, false, rules)
     let req: Req = Req.simple("api.example.com", "GET", "/x", true)
     let trace: AuditTrace = AuditTrace.empty()
-    let (_, outcome): (Req, Outcome) = run_plain(cfg, move req, mut trace)
+    let (_, outcome): (Req, Outcome) = preflight_request(cfg, move req, mut trace)
     assert outcome is Outcome.Continue
     assert trace.records[0].annotations[0].value == "0"
 }
 
 test "default deny rejects unmatched requests with 403" {
-    let rules: Vec<Rule> = [
-        rule("openrouter.ai", str_vec([]), str_vec(["/api/v1/*"]), false),
+    let rules: Vec<GateRule> = [
+        gate_rule("openrouter.ai", Vec.new(), str_vec(["/api/v1/*"]), false)?,
     ]
-    let cfg: AllowlistConfig = allow_config(false, rules)
+    let cfg: GateConfig = gate_config(false, false, rules)
     let req: Req = Req.simple("openrouter.ai", "GET", "/api/v2/models", true)
     let trace: AuditTrace = AuditTrace.empty()
-    let (_, outcome): (Req, Outcome) = run_plain(cfg, move req, mut trace)
+    let (_, outcome): (Req, Outcome) = preflight_request(cfg, move req, mut trace)
     match outcome {
         Outcome.Reject { status, reason } => {
             assert status == 403u16
-            assert reason == "allowlist"
+            assert reason == "gate"
         }
         _ => assert false,
     }
@@ -82,28 +74,51 @@ test "default deny rejects unmatched requests with 403" {
 }
 
 test "warn mode allows unmatched requests and records warn" {
-    let rules: Vec<Rule> = [
-        rule("openrouter.ai", str_vec([]), str_vec([]), false),
+    let rules: Vec<GateRule> = [
+        gate_rule("openrouter.ai", Vec.new(), Vec.new(), false)?,
     ]
-    let cfg: AllowlistConfig = allow_config(true, rules)
+    let cfg: GateConfig = gate_config(true, false, rules)
     let req: Req = Req.simple("evil.test", "GET", "/x", true)
     let trace: AuditTrace = AuditTrace.empty()
-    let (_, outcome): (Req, Outcome) = run_plain(cfg, move req, mut trace)
+    let (_, outcome): (Req, Outcome) = preflight_request(cfg, move req, mut trace)
     assert outcome is Outcome.Continue
     assert trace.records.len() == 1u64
     assert trace.records[0].action == "warn"
 }
 
-test "unsafe paths reject with 400 before allowlist matching" {
-    let rules: Vec<Rule> = [
-        rule("*", str_vec([]), str_vec([]), false),
+test "gate stub rule replies without forwarding and works in enforce mode" {
+    let matcher: Match = compile_match("stub.example", str_vec(["POST"]), str_vec(["/token"]), Vec.new(), true, Vec.new())?
+    let rule: GateRule = GateRule {
+        matcher,
+        action: GateAction.Stub { status: 200u16, content_type: "application/json", body: "{\"ok\":true}" },
+    }
+    let cfg: GateConfig = gate_config(false, false, [rule])
+    let req: Req = Req.simple("stub.example", "POST", "/token", true)
+    let trace: AuditTrace = AuditTrace.empty()
+    let (_, outcome): (Req, Outcome) = preflight_request(cfg, move req, mut trace)
+    match outcome {
+        Outcome.Stub { status, content_type, body } => {
+            assert status == 200u16
+            assert content_type == "application/json"
+            assert body == "{\"ok\":true}"
+        }
+        _ => assert false,
+    }
+    assert trace.records.len() == 1u64
+    assert trace.records[0].action == "stub"
+    assert trace.records[0].annotations[0].value == "0"
+}
+
+test "unsafe paths reject with 400 before gate matching" {
+    let rules: Vec<GateRule> = [
+        gate_rule("*", Vec.new(), Vec.new(), false)?,
     ]
     let bad_paths: [str] = ["/api/../secret", "/./x", "/a/..;/x", "/a/..\\x"]
     for p in bad_paths {
-        let cfg: AllowlistConfig = allow_config(false, rules)
+        let cfg: GateConfig = gate_config(false, false, rules.clone())
         let req: Req = Req.simple("openrouter.ai", "GET", p, true)
         let trace: AuditTrace = AuditTrace.empty()
-        let (_, outcome): (Req, Outcome) = run_plain(cfg, move req, mut trace)
+        let (_, outcome): (Req, Outcome) = preflight_request(cfg, move req, mut trace)
         match outcome {
             Outcome.Reject { status, reason } => {
                 assert status == 400u16
@@ -118,53 +133,19 @@ test "unsafe paths reject with 400 before allowlist matching" {
 }
 
 test "rule tls requirement gates plain http requests" {
-    let rules: Vec<Rule> = [
-        rule("openrouter.ai", str_vec([]), str_vec([]), true),
+    let rules: Vec<GateRule> = [
+        gate_rule("openrouter.ai", Vec.new(), Vec.new(), true)?,
     ]
-    let cfg: AllowlistConfig = allow_config(false, rules)
+    let cfg: GateConfig = gate_config(false, false, rules.clone())
     let req: Req = Req.simple("openrouter.ai", "GET", "/x", false)
     let trace: AuditTrace = AuditTrace.empty()
-    let (_, outcome): (Req, Outcome) = run_plain(cfg, move req, mut trace)
-    assert outcome is Outcome.Reject { status: 403u16, reason: "allowlist" }
+    let (_, outcome): (Req, Outcome) = preflight_request(cfg, move req, mut trace)
+    assert outcome is Outcome.Reject { status: 403u16, reason: "gate" }
+    let cfg2: GateConfig = gate_config(false, false, rules)
     let req2: Req = Req.simple("openrouter.ai", "GET", "/x", true)
     let trace2: AuditTrace = AuditTrace.empty()
-    let (_, outcome2): (Req, Outcome) = run_plain(cfg, move req2, mut trace2)
+    let (_, outcome2): (Req, Outcome) = preflight_request(cfg2, move req2, mut trace2)
     assert outcome2 is Outcome.Continue
-}
-
-test "preflight stops before credentials for rejects and stubs" {
-    let rules: Vec<Rule> = [
-        rule("openrouter.ai", str_vec([]), str_vec(["/api/v1/*"]), false),
-    ]
-    let cfg: AllowlistConfig = allow_config(false, rules)
-    let req: Req = Req.simple("evil.test", "GET", "/x", true)
-    let trace: AuditTrace = AuditTrace.empty()
-    let (_, outcome): (Req, Outcome) = preflight_request(cfg, move req, mut trace)
-    assert outcome is Outcome.Reject { status: 403u16, reason: "allowlist" }
-    assert trace.records.len() == 1u64
-
-    let rules2: Vec<Rule> = [
-        rule("oauth2.googleapis.com", str_vec(["POST"]), str_vec(["/token"]), true),
-    ]
-    let cfg2: AllowlistConfig = allow_config(false, rules2)
-    let stub_req: Req = Req.simple("oauth2.googleapis.com", "POST", "/token", true)
-    let trace2: AuditTrace = AuditTrace.empty()
-    let (_, stub_outcome): (Req, Outcome) = preflight_request(cfg2, move stub_req, mut trace2)
-    match stub_outcome {
-        Outcome.Stub { status, .. } => assert status == 200u16,
-        _ => assert false,
-    }
-    assert trace2.records.len() == 2u64
-    assert trace2.records[1].action == "stub"
-
-    let ok_req: Req = Req.simple("openrouter.ai", "GET", "/api/v1/models", true)
-    let trace3: AuditTrace = AuditTrace.empty()
-    let (after, pre): (Req, Outcome) = preflight_request(cfg, move ok_req, mut trace3)
-    assert pre is Outcome.Continue
-    let swaps: Vec<SecretSwap> = Vec.new()
-    let (_, applied): (Req, Outcome) = apply_credentials(Vec.new(), Option.None, swaps, Vec.new(), move after, mut trace3)
-    assert applied is Outcome.Continue
-    assert trace3.records.len() == 1u64
 }
 
 test "Req.simple fills empty headers, body, and query" {
@@ -179,29 +160,30 @@ test "pipeline laws over random hosts and paths" (seed: u64) {
     let rng: std.rand.Rng = std.rand.seeded(seed)
     let hosts: [str] = ["api.example.com", "example.com", "openrouter.ai", "evil.test", "x.googleapis.com"]
     let paths: [str] = ["/api/v1/models", "/token", "/v1/a", "/health"]
+    let r0: GateRule = gate_rule("*.example.com", Vec.new(), str_vec(["/api/*"]), false)?
+    let r1: GateRule = gate_rule("openrouter.ai", Vec.new(), Vec.new(), false)?
+    let r2: GateRule = gate_rule("oauth2.googleapis.com", str_vec(["POST"]), str_vec(["/token"]), true)?
+    let rules: Vec<GateRule> = [r0, r1, r2]
     for _ in 0..16 {
         let host: str = hosts[rng.below(5u64)].clone()
         let path: str = paths[rng.below(4u64)].clone()
         let method: str = if rng.below(2u64) == 0u64 { "GET" } else { "POST" }
-        let rules: Vec<Rule> = [
-            rule("*.example.com", str_vec([]), str_vec(["/api/*"]), false),
-            rule("openrouter.ai", str_vec([]), str_vec([]), false),
-            rule("oauth2.googleapis.com", str_vec(["POST"]), str_vec(["/token"]), true),
-        ]
-        let matches: bool = match_rules(rules, host, method, path, true) is Option.Some { .. }
-        let cfg: AllowlistConfig = allow_config(false, rules)
+        let matches: bool = match_request(rules[0].matcher, host, method, path, true, Option.None)
+            || match_request(rules[1].matcher, host, method, path, true, Option.None)
+            || match_request(rules[2].matcher, host, method, path, true, Option.None)
+        let cfg: GateConfig = gate_config(false, false, rules.clone())
         let req: Req = Req.simple(host, method, path, true)
         let trace: AuditTrace = AuditTrace.empty()
-        let (_, outcome): (Req, Outcome) = run_plain(cfg, move req, mut trace)
+        let (_, outcome): (Req, Outcome) = preflight_request(cfg, move req, mut trace)
         if matches {
             assert outcome is Outcome.Continue
         } else if outcome is Outcome.Continue {
             assert false
         }
-        let warn_cfg: AllowlistConfig = allow_config(true, rules)
+        let warn_cfg: GateConfig = gate_config(true, false, rules.clone())
         let req2: Req = Req.simple(host, method, path, true)
         let trace2: AuditTrace = AuditTrace.empty()
-        let (_, warn_outcome): (Req, Outcome) = run_plain(warn_cfg, move req2, mut trace2)
+        let (_, warn_outcome): (Req, Outcome) = preflight_request(warn_cfg, move req2, mut trace2)
         assert warn_outcome is Outcome.Continue
     }
 }

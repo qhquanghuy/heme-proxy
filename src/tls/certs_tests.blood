@@ -172,12 +172,12 @@ test "wildcard leaves verify for random subdomains" (seed: u64) {
 }
 
 test "distinct_hosts keeps first-seen deduplicated patterns and skips star" {
-    let rules: Vec<Rule> = [
-        Rule { host: "openrouter.ai", methods: Vec.new(), paths: Vec.new(), require_tls: false },
-        Rule { host: "*.googleapis.com", methods: Vec.new(), paths: Vec.new(), require_tls: false },
-        Rule { host: "openrouter.ai", methods: Vec.new(), paths: Vec.new(), require_tls: false },
-        Rule { host: "*", methods: Vec.new(), paths: Vec.new(), require_tls: false },
-        Rule { host: "oauth2.googleapis.com", methods: Vec.new(), paths: Vec.new(), require_tls: false },
+    let rules: Vec<Match> = [
+        compile_match("openrouter.ai", Vec.new(), Vec.new(), Vec.new(), false, Vec.new())?,
+        compile_match("*.googleapis.com", Vec.new(), Vec.new(), Vec.new(), false, Vec.new())?,
+        compile_match("openrouter.ai", Vec.new(), Vec.new(), Vec.new(), false, Vec.new())?,
+        compile_match("*", Vec.new(), Vec.new(), Vec.new(), false, Vec.new())?,
+        compile_match("oauth2.googleapis.com", Vec.new(), Vec.new(), Vec.new(), false, Vec.new())?,
     ]
     let hosts: Vec<str> = distinct_hosts(rules)
     assert hosts.len() == 3u64
@@ -191,9 +191,9 @@ test "build_identities produces a config for literal and wildcard patterns" {
         let validity = base_validity()
         let ca = generate_ca("heme-proxy CA", validity)?
         let loaded: LoadedCa = load_ca(ca.cert_pem, ca.key_pem)?
-        let rules: Vec<Rule> = [
-            Rule { host: "localhost", methods: Vec.new(), paths: Vec.new(), require_tls: false },
-            Rule { host: "*.googleapis.com", methods: Vec.new(), paths: Vec.new(), require_tls: false },
+        let rules: Vec<Match> = [
+            compile_match("localhost", Vec.new(), Vec.new(), Vec.new(), false, Vec.new())?,
+            compile_match("*.googleapis.com", Vec.new(), Vec.new(), Vec.new(), false, Vec.new())?,
         ]
         let hosts: Vec<str> = distinct_hosts(rules)
         let ids: Vec<tls.ServerIdentity> = build_identities(loaded, hosts, validity)?

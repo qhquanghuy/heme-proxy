@@ -1,15 +1,12 @@
 namespace heme_proxy;
 
-@derive(std.Eq)
 pub struct Config {
     pub proxy: ProxyConfig
     pub tls: TlsConfig
     pub metrics: MetricsConfig
     pub log: LogConfig
-    pub allowlist: AllowlistConfig
-    pub secrets: Vec<SecretConfig>
-    pub gcp_auth: Vec<GcpAuthConfig>
-    pub aws_auth: Vec<AwsAuthConfig>
+    pub gate: GateConfig
+    pub auths: Vec<AuthEntry>
 }
 
 @derive(std.Eq)
@@ -40,44 +37,184 @@ pub struct LogConfig {
 }
 
 @derive(std.Eq)
-pub struct AllowlistConfig {
-    pub warn: bool
-    pub rules: Vec<Rule>
+pub enum TplPart {
+    Lit { text: str },
+    Var { name: str },
 }
 
 @derive(std.Eq)
-pub struct SecretConfig {
-    pub name: str
-    pub proxy_value: str
-    pub match_headers: Vec<str>
-    pub require: bool
-    pub source: SecretSource
-    pub rules: Vec<Rule>
+pub struct Tpl {
+    pub parts: Vec<TplPart>,
 }
 
 @derive(std.Eq)
-pub enum SecretSource {
+pub enum Target {
+    Header { name: str },
+    Query { param: str },
+    AllHeaders,
+    QueryString,
+}
+
+@derive(std.Eq)
+pub enum Pattern {
+    Whole,
+    Literal { dummy: str },
+}
+
+@derive(std.Eq)
+pub enum OnMissing {
+    Fail,
+    Ignore,
+}
+
+@derive(std.Eq)
+pub enum SecretRef {
+    Literal { text: str },
     File { path: str, ttl_ms: u64 },
 }
 
 @derive(std.Eq)
-pub struct GcpAuthConfig {
-    pub adc_path: str
-    pub scopes: Vec<str>
-    pub rules: Vec<Rule>
+pub enum OAuth2Grant {
+    ClientCredentials,
+    RefreshToken,
 }
 
 @derive(std.Eq)
-pub struct AwsAuthConfig {
-    pub sso_cache_dir: str
-    pub sso_start_url: str
-    pub sso_region: str
+pub enum GcpVariant {
+    Adc,
+}
+
+@derive(std.Eq)
+pub enum Value {
+    Literal { text: str },
+    File { path: str, ttl_ms: u64 },
+    OAuth2 {
+        grant: OAuth2Grant,
+        token_endpoint: str,
+        client_id: SecretRef,
+        client_secret: SecretRef,
+        refresh_token: Option<SecretRef>,
+        scopes: Vec<str>,
+    },
+    Gcp {
+        variant: GcpVariant,
+        adc_path: str,
+        scopes: Vec<str>,
+    },
+}
+
+@derive(std.Eq)
+pub struct Put {
+    pub target: Target
+    pub pattern: Pattern
+    pub replacement: Tpl
+    pub value: Value
+    pub on_missing: OnMissing
+}
+
+@derive(std.Eq)
+pub enum HmacAlgo {
+    Sha256,
+    Sha512,
+}
+
+@derive(std.Eq)
+pub enum KeyEncoding {
+    Raw,
+    Hex,
+    Base64,
+}
+
+@derive(std.Eq)
+pub enum SignatureEncoding {
+    Hex,
+    Base64,
+}
+
+@derive(std.Eq)
+pub enum TimestampFormat {
+    Unix,
+}
+
+@derive(std.Eq)
+pub enum KeySource {
+    Literal { text: str },
+    File { path: str, ttl_ms: u64 },
+}
+
+@derive(std.Eq)
+pub struct HmacKey {
+    pub encoding: KeyEncoding
+    pub source: KeySource
+}
+
+@derive(std.Eq)
+pub struct HmacTimestamp {
+    pub header: str
+    pub format: TimestampFormat
+}
+
+@derive(std.Eq)
+pub struct HmacSignature {
+    pub header: str
+    pub encoding: SignatureEncoding
+}
+
+@derive(std.Eq)
+pub struct Hmac {
+    pub algorithm: HmacAlgo
+    pub message: Tpl
+    pub timestamp: HmacTimestamp
+    pub signature: HmacSignature
+    pub key: HmacKey
+}
+
+@derive(std.Eq)
+pub struct AwsSsoConfig {
+    pub cache_dir: str
+    pub start_url: str
+    pub reg: str
     pub account_id: str
     pub role_name: str
-    pub rules: Vec<Rule>
     pub session_name: str = "heme-proxy"
-    pub sso_oidc_url: str = ""
-    pub sso_portal_url: str = ""
+    pub oidc_url: str = ""
+    pub portal_url: str = ""
+}
+
+@derive(std.Eq)
+pub enum AwsCreds {
+    Sso { config: AwsSsoConfig },
+}
+
+@derive(std.Eq)
+pub enum Attach {
+    Put { put: Put },
+    Hmac { hmac: Hmac },
+    AwsSigV4 { creds: AwsCreds },
+}
+
+pub struct AuthEntry {
+    pub name: str
+    pub matcher: Match
+    pub attach: Attach
+}
+
+@derive(std.Eq)
+pub enum GateAction {
+    Allow,
+    Deny { reason: str },
+    Stub { status: u16, content_type: str, body: str },
+}
+
+pub struct GateRule {
+    pub matcher: Match
+    pub action: GateAction
+}
+
+pub struct GateConfig {
+    pub warn: bool
+    pub default_allow: bool
+    pub rules: Vec<GateRule>
 }
 
 pub struct ConfigError {
@@ -88,7 +225,7 @@ priv fn cfg_fail(move message: str) -> ConfigError {
     ConfigError { message }
 }
 
-priv fn str_in(xs: [str], x: str) -> bool {
+priv fn in_fixed(xs: [str], x: str) -> bool {
     for i in 0..xs.len {
         if xs[i] == x { return true }
     }
@@ -100,7 +237,7 @@ priv fn check_keys(v: toml.Value, ctx: str, allowed: [str]) fails { ConfigError 
         fail cfg_fail("$ctx: expected a table")
     }
     for e in entries {
-        if !str_in(allowed, e.key) {
+        if !in_fixed(allowed, e.key) {
             fail cfg_fail("unknown key $ctx.${e.key}")
         }
     }
@@ -110,6 +247,13 @@ priv fn req_str(t: toml.Value, key: str, ctx: str) -> str fails { ConfigError } 
     match t.get_str(key) {
         Option.Some(s) => s,
         Option.None => fail cfg_fail("$ctx.$key: missing or not a string"),
+    }
+}
+
+priv fn req_value(t: toml.Value, key: str, ctx: str) -> toml.Value fails { ConfigError } {
+    match t.get(key) {
+        Option.Some(found) => found.clone(),
+        Option.None => fail cfg_fail("$ctx.$key: missing"),
     }
 }
 
@@ -171,16 +315,6 @@ priv fn opt_tables(t: toml.Value, key: str, ctx: str) -> Vec<toml.Value> fails {
     }
 }
 
-priv fn req_table(t: toml.Value, key: str, ctx: str) -> toml.Value fails { ConfigError } {
-    match t.get(key) {
-        Option.Some(found) => match found {
-            toml.Value.Table { .. } => found.clone(),
-            _ => fail cfg_fail("$ctx.$key: expected a table"),
-        },
-        Option.None => fail cfg_fail("$ctx.$key: missing table"),
-    }
-}
-
 /// Duration string with an `ms`, `s`, `m` or `h` suffix.
 pub fn parse_duration_ms(text: str) -> Option<u64> {
     let unit_len: u64 = if std.text.ends_with(text, "ms") {
@@ -213,39 +347,452 @@ pub fn parse_duration_ms(text: str) -> Option<u64> {
     Option.Some(ms)
 }
 
-priv fn parse_rules_field(v: toml.Value, key: str, ctx: str) -> Vec<Rule> fails { ConfigError } {
-    let raw: Vec<toml.Value> = opt_tables(v, key, ctx)?
-    let out: Vec<Rule> = Vec.new()
-    for i in 0..raw.len() {
-        out.push(parse_rule(raw[i], "$ctx.$key[${i}]")?)
+priv fn opt_duration(t: toml.Value, key: str, default: u64, ctx: str) -> u64 fails { ConfigError } {
+    match t.get(key) {
+        Option.None => default,
+        Option.Some(found) => match found {
+            toml.Value.Str { v } => match parse_duration_ms(v) {
+                Option.Some(ms) => ms,
+                Option.None => fail cfg_fail("$ctx.$key: invalid duration '$v'"),
+            },
+            _ => fail cfg_fail("$ctx.$key: expected a duration string"),
+        },
     }
-    out
 }
 
-priv fn parse_rule(v: toml.Value, ctx: str) -> Rule fails { ConfigError } {
-    check_keys(v, ctx, ["host", "methods", "paths", "require_tls"])?
+priv fn parse_template(text: str, allowed: [str], ctx: str) -> Tpl fails { ConfigError } {
+    let bytes: [u8] = text
+    let parts: Vec<TplPart> = Vec.new()
+    let lit_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b == 123u8 {
+            if i > lit_start {
+                parts.push(TplPart.Lit { text: text[lit_start..i].clone() })
+            }
+            let close: u64 = i + 1u64
+            while close < bytes.len && bytes[close] != 125u8 {
+                if bytes[close] == 123u8 {
+                    fail cfg_fail("$ctx: nested '{' in template")
+                }
+                close = close + 1u64
+            }
+            if close >= bytes.len {
+                fail cfg_fail("$ctx: unterminated '{' in template")
+            }
+            let name: str = text[i + 1u64..close].clone()
+            if name.len() == 0u64 || !in_fixed(allowed, name) {
+                fail cfg_fail("$ctx: unknown template variable '{$name}'")
+            }
+            parts.push(TplPart.Var { name })
+            i = close + 1u64
+            lit_start = i
+        } else if b == 125u8 {
+            fail cfg_fail("$ctx: stray '}' in template")
+        } else {
+            i = i + 1u64
+        }
+    }
+    if lit_start < bytes.len {
+        parts.push(TplPart.Lit { text: text[lit_start..bytes.len].clone() })
+    }
+    Tpl { parts }
+}
+
+priv fn parse_match_fields(v: toml.Value, ctx: str) -> Match fails { ConfigError } {
     let host: str = req_str(v, "host", ctx)?
-    if !valid_host_pattern(host) {
-        fail cfg_fail("$ctx.host: invalid host pattern '$host'")
-    }
     let methods: Vec<str> = opt_str_vec(v, "methods", ctx)?
-    for m in methods {
-        if m.len() == 0u64 {
-            fail cfg_fail("$ctx.methods: empty method")
-        }
-    }
     let paths: Vec<str> = opt_str_vec(v, "paths", ctx)?
-    for p in paths {
-        if !std.text.starts_with(p, "/") {
-            fail cfg_fail("$ctx.paths: path must start with '/': '$p'")
+    let path_regex: Vec<str> = opt_str_vec(v, "path_regex", ctx)?
+    let require_tls: bool = opt_bool(v, "require_tls", false)
+    let access_key_ids: Vec<str> = opt_str_vec(v, "access_key_ids", ctx)?
+    try {
+        compile_match(host, methods, paths, path_regex, require_tls, access_key_ids)?
+    } catch {
+        ConfigError { message } => fail cfg_fail("$ctx: $message"),
+    }
+}
+
+priv fn parse_match(v: toml.Value, ctx: str) -> Match fails { ConfigError } {
+    check_keys(v, ctx, ["host", "methods", "paths", "path_regex", "require_tls", "access_key_ids"])?
+    parse_match_fields(v, ctx)?
+}
+
+priv fn parse_target(v: toml.Value, ctx: str) -> Target fails { ConfigError } {
+    check_keys(v, ctx, ["header", "query", "all_headers", "query_string"])?
+    let count: u64 = 0u64
+    let out: Option<Target> = Option.None
+    match v.get("header") {
+        Option.Some(_) => {
+            count = count + 1u64
+            let name: str = req_str(v, "header", ctx)?
+            if name.len() == 0u64 { fail cfg_fail("$ctx.header: must not be empty") }
+            out = Option.Some(Target.Header { name })
+        }
+        Option.None => {}
+    }
+    match v.get("query") {
+        Option.Some(_) => {
+            count = count + 1u64
+            let param: str = req_str(v, "query", ctx)?
+            if param.len() == 0u64 { fail cfg_fail("$ctx.query: must not be empty") }
+            out = Option.Some(Target.Query { param })
+        }
+        Option.None => {}
+    }
+    match v.get("all_headers") {
+        Option.Some(_) => {
+            count = count + 1u64
+            match v.get_bool("all_headers") {
+                Option.Some(b) => if !b { fail cfg_fail("$ctx.all_headers: must be true") },
+                Option.None => fail cfg_fail("$ctx.all_headers: must be true"),
+            }
+            out = Option.Some(Target.AllHeaders)
+        }
+        Option.None => {}
+    }
+    match v.get("query_string") {
+        Option.Some(_) => {
+            count = count + 1u64
+            match v.get_bool("query_string") {
+                Option.Some(b) => if !b { fail cfg_fail("$ctx.query_string: must be true") },
+                Option.None => fail cfg_fail("$ctx.query_string: must be true"),
+            }
+            out = Option.Some(Target.QueryString)
+        }
+        Option.None => {}
+    }
+    if count != 1u64 {
+        fail cfg_fail("$ctx: exactly one target variant required")
+    }
+    match out {
+        Option.Some(t) => t,
+        Option.None => fail cfg_fail("$ctx: missing target variant"),
+    }
+}
+
+priv fn parse_pattern(v: toml.Value, ctx: str) -> Pattern fails { ConfigError } {
+    check_keys(v, ctx, ["whole", "literal"])?
+    let count: u64 = 0u64
+    let out: Option<Pattern> = Option.None
+    match v.get("whole") {
+        Option.Some(_) => {
+            count = count + 1u64
+            match v.get_bool("whole") {
+                Option.Some(b) => if !b { fail cfg_fail("$ctx.whole: must be true") },
+                Option.None => fail cfg_fail("$ctx.whole: must be true"),
+            }
+            out = Option.Some(Pattern.Whole)
+        }
+        Option.None => {}
+    }
+    match v.get("literal") {
+        Option.Some(_) => {
+            count = count + 1u64
+            let dummy: str = req_str(v, "literal", ctx)?
+            if dummy.len() == 0u64 { fail cfg_fail("$ctx.literal: must not be empty") }
+            out = Option.Some(Pattern.Literal { dummy })
+        }
+        Option.None => {}
+    }
+    if count != 1u64 {
+        fail cfg_fail("$ctx: exactly one pattern variant required")
+    }
+    match out {
+        Option.Some(p) => p,
+        Option.None => fail cfg_fail("$ctx: missing pattern variant"),
+    }
+}
+
+priv fn parse_secret_ref(v: toml.Value, ctx: str) -> SecretRef fails { ConfigError } {
+    match v {
+        toml.Value.Str { v: text } => SecretRef.Literal { text: text.clone() },
+        toml.Value.Table { .. } => {
+            check_keys(v, ctx, ["file", "ttl"])?
+            let path: str = req_str(v, "file", ctx)?
+            if path.len() == 0u64 { fail cfg_fail("$ctx.file: must not be empty") }
+            let ttl_ms: u64 = opt_duration(v, "ttl", 60_000u64, ctx)?
+            SecretRef.File { path, ttl_ms }
+        }
+        _ => fail cfg_fail("$ctx: expected a string or a file table"),
+    }
+}
+
+priv fn parse_source(v: toml.Value, ctx: str) -> Value fails { ConfigError } {
+    let kind: str = req_str(v, "type", ctx)?
+    if kind == "file" {
+        check_keys(v, ctx, ["type", "path", "ttl"])?
+        let path: str = req_str(v, "path", ctx)?
+        if path.len() == 0u64 { fail cfg_fail("$ctx.path: must not be empty") }
+        let ttl_ms: u64 = opt_duration(v, "ttl", 60_000u64, ctx)?
+        return Value.File { path, ttl_ms }
+    }
+    if kind == "literal" {
+        check_keys(v, ctx, ["type", "text"])?
+        let text: str = req_str(v, "text", ctx)?
+        if text.len() == 0u64 { fail cfg_fail("$ctx.text: must not be empty") }
+        return Value.Literal { text }
+    }
+    if kind == "oauth2" {
+        check_keys(v, ctx, ["type", "grant", "token_endpoint", "client_id", "client_secret", "refresh_token", "scopes"])?
+        let grant_text: str = req_str(v, "grant", ctx)?
+        let grant: OAuth2Grant = if grant_text == "client_credentials" {
+            OAuth2Grant.ClientCredentials
+        } else if grant_text == "refresh_token" {
+            OAuth2Grant.RefreshToken
+        } else {
+            fail cfg_fail("$ctx.grant: unsupported grant '$grant_text'")
+        }
+        let token_endpoint: str = req_str(v, "token_endpoint", ctx)?
+        if !std.text.starts_with(token_endpoint, "https://") {
+            fail cfg_fail("$ctx.token_endpoint: must be an https URL")
+        }
+        let client_id: SecretRef = parse_secret_ref(req_value(v, "client_id", ctx)?, "$ctx.client_id")?
+        let client_secret: SecretRef = parse_secret_ref(req_value(v, "client_secret", ctx)?, "$ctx.client_secret")?
+        let refresh_token: Option<SecretRef> = match v.get("refresh_token") {
+            Option.Some(found) => Option.Some(parse_secret_ref(found, "$ctx.refresh_token")?),
+            Option.None => Option.None,
+        }
+        match grant {
+            .RefreshToken => match refresh_token {
+                Option.Some(_) => {}
+                Option.None => fail cfg_fail("$ctx.refresh_token: required for refresh_token grant"),
+            }
+            .ClientCredentials => match refresh_token {
+                Option.Some(_) => fail cfg_fail("$ctx.refresh_token: not allowed for client_credentials grant"),
+                Option.None => {}
+            }
+        }
+        let scopes: Vec<str> = opt_str_vec(v, "scopes", ctx)?
+        for s in scopes {
+            if s.len() == 0u64 { fail cfg_fail("$ctx.scopes: empty scope") }
+        }
+        return Value.OAuth2 {
+            grant,
+            token_endpoint,
+            client_id,
+            client_secret,
+            refresh_token,
+            scopes,
         }
     }
-    Rule {
-        host,
-        methods,
-        paths,
-        require_tls: opt_bool(v, "require_tls", false),
+    if kind == "gcp" {
+        check_keys(v, ctx, ["type", "variant", "adc_path", "scopes"])?
+        let variant_text: str = req_str(v, "variant", ctx)?
+        if variant_text != "adc" {
+            fail cfg_fail("$ctx.variant: unsupported variant '$variant_text'")
+        }
+        let adc_path: str = req_str(v, "adc_path", ctx)?
+        if adc_path.len() == 0u64 { fail cfg_fail("$ctx.adc_path: must not be empty") }
+        let scopes: Vec<str> = opt_str_vec(v, "scopes", ctx)?
+        if scopes.len() == 0u64 { fail cfg_fail("$ctx.scopes: must not be empty") }
+        for s in scopes {
+            if s.len() == 0u64 { fail cfg_fail("$ctx.scopes: empty scope") }
+        }
+        return Value.Gcp { variant: GcpVariant.Adc, adc_path, scopes }
     }
+    fail cfg_fail("$ctx.type: unsupported source type '$kind'")
+}
+
+priv fn parse_put(v: toml.Value, ctx: str) -> Put fails { ConfigError } {
+    check_keys(v, ctx, ["target", "format", "pattern", "on_missing", "source"])?
+    let target: Target = parse_target(req_value(v, "target", ctx)?, "$ctx.target")?
+    let pattern: Pattern = match v.get("pattern") {
+        Option.Some(found) => parse_pattern(found, "$ctx.pattern")?,
+        Option.None => Pattern.Whole,
+    }
+    let broad: bool = match target {
+        .AllHeaders => true,
+        .QueryString => true,
+        _ => false,
+    }
+    if broad {
+        match pattern {
+            .Whole => fail cfg_fail("$ctx.pattern: whole pattern requires header or query target"),
+            .Literal { .. } => {}
+        }
+    }
+    let format_text: str = opt_str(v, "format", "{value}")
+    let replacement: Tpl = parse_template(format_text, ["value"], "$ctx.format")?
+    let on_missing_text: str = opt_str(v, "on_missing", "ignore")
+    let on_missing: OnMissing = if on_missing_text == "fail" {
+        OnMissing.Fail
+    } else if on_missing_text == "ignore" {
+        OnMissing.Ignore
+    } else {
+        fail cfg_fail("$ctx.on_missing: expected fail or ignore")
+    }
+    let value: Value = parse_source(req_value(v, "source", ctx)?, "$ctx.source")?
+    Put { target, pattern, replacement, value, on_missing }
+}
+
+priv fn parse_key_encoding(text: str, ctx: str) -> KeyEncoding fails { ConfigError } {
+    if text == "raw" { return KeyEncoding.Raw }
+    if text == "hex" { return KeyEncoding.Hex }
+    if text == "base64" { return KeyEncoding.Base64 }
+    fail cfg_fail("$ctx: unsupported encoding '$text'")
+}
+
+priv fn parse_hmac(v: toml.Value, ctx: str) -> Hmac fails { ConfigError } {
+    check_keys(v, ctx, ["algorithm", "message", "timestamp", "signature", "key"])?
+    let algo_text: str = req_str(v, "algorithm", ctx)?
+    let algorithm: HmacAlgo = if algo_text == "hmac-sha256" {
+        HmacAlgo.Sha256
+    } else if algo_text == "hmac-sha512" {
+        HmacAlgo.Sha512
+    } else {
+        fail cfg_fail("$ctx.algorithm: unsupported algorithm '$algo_text'")
+    }
+    let message_text: str = req_str(v, "message", ctx)?
+    let message: Tpl = parse_template(
+        message_text,
+        ["method", "path", "timestamp", "body_sha256"],
+        "$ctx.message",
+    )?
+    let ts_v: toml.Value = req_value(v, "timestamp", ctx)?
+    check_keys(ts_v, "$ctx.timestamp", ["header", "format"])?
+    let ts_header: str = req_str(ts_v, "header", "$ctx.timestamp")?
+    if ts_header.len() == 0u64 { fail cfg_fail("$ctx.timestamp.header: must not be empty") }
+    let ts_format_text: str = req_str(ts_v, "format", "$ctx.timestamp")?
+    if ts_format_text != "unix" {
+        fail cfg_fail("$ctx.timestamp.format: unsupported format '$ts_format_text'")
+    }
+    let timestamp: HmacTimestamp = HmacTimestamp { header: ts_header, format: TimestampFormat.Unix }
+    let sig_v: toml.Value = req_value(v, "signature", ctx)?
+    check_keys(sig_v, "$ctx.signature", ["header", "encoding"])?
+    let sig_header: str = req_str(sig_v, "header", "$ctx.signature")?
+    if sig_header.len() == 0u64 { fail cfg_fail("$ctx.signature.header: must not be empty") }
+    let sig_enc_text: str = req_str(sig_v, "encoding", "$ctx.signature")?
+    let sig_encoding: SignatureEncoding = if sig_enc_text == "hex" {
+        SignatureEncoding.Hex
+    } else if sig_enc_text == "base64" {
+        SignatureEncoding.Base64
+    } else {
+        fail cfg_fail("$ctx.signature.encoding: unsupported encoding '$sig_enc_text'")
+    }
+    let sig: HmacSignature = HmacSignature { header: sig_header, encoding: sig_encoding }
+    let key_v: toml.Value = req_value(v, "key", ctx)?
+    check_keys(key_v, "$ctx.key", ["type", "path", "ttl", "text", "encoding"])?
+    let key_kind: str = req_str(key_v, "type", "$ctx.key")?
+    let key_source: KeySource = if key_kind == "file" {
+        let path: str = req_str(key_v, "path", "$ctx.key")?
+        if path.len() == 0u64 { fail cfg_fail("$ctx.key.path: must not be empty") }
+        let ttl_ms: u64 = opt_duration(key_v, "ttl", 60_000u64, "$ctx.key")?
+        KeySource.File { path, ttl_ms }
+    } else if key_kind == "literal" {
+        let text: str = req_str(key_v, "text", "$ctx.key")?
+        if text.len() == 0u64 { fail cfg_fail("$ctx.key.text: must not be empty") }
+        KeySource.Literal { text }
+    } else {
+        fail cfg_fail("$ctx.key.type: unsupported key type '$key_kind'")
+    }
+    let key_enc_text: str = opt_str(key_v, "encoding", "raw")
+    let key_encoding: KeyEncoding = parse_key_encoding(key_enc_text, "$ctx.key.encoding")?
+    let key: HmacKey = HmacKey { encoding: key_encoding, source: key_source }
+    Hmac { algorithm, message, timestamp, signature: sig, key }
+}
+
+priv fn parse_aws_source(v: toml.Value, ctx: str) -> AwsCreds fails { ConfigError } {
+    check_keys(v, ctx, ["type", "start_url", "region", "account_id", "role_name", "session_name", "cache_dir", "oidc_url", "portal_url"])?
+    let kind: str = req_str(v, "type", ctx)?
+    if kind != "sso" {
+        fail cfg_fail("$ctx.type: unsupported aws source type '$kind'")
+    }
+    let config: AwsSsoConfig = AwsSsoConfig {
+        cache_dir: req_str(v, "cache_dir", ctx)?,
+        start_url: req_str(v, "start_url", ctx)?,
+        reg: req_str(v, "region", ctx)?,
+        account_id: req_str(v, "account_id", ctx)?,
+        role_name: req_str(v, "role_name", ctx)?,
+        session_name: opt_str(v, "session_name", "heme-proxy"),
+        oidc_url: opt_str(v, "oidc_url", ""),
+        portal_url: opt_str(v, "portal_url", ""),
+    }
+    AwsCreds.Sso { config }
+}
+
+priv fn parse_aws_sigv4(v: toml.Value, ctx: str) -> AwsCreds fails { ConfigError } {
+    check_keys(v, ctx, ["source"])?
+    parse_aws_source(req_value(v, "source", ctx)?, "$ctx.source")?
+}
+
+priv fn parse_auth(v: toml.Value, ctx: str) -> AuthEntry fails { ConfigError } {
+    check_keys(v, ctx, ["name", "match", "put", "hmac", "aws_sigv4"])?
+    let name: str = req_str(v, "name", ctx)?
+    let matcher: Match = parse_match(req_value(v, "match", ctx)?, "$ctx.match")?
+    let variants: Vec<str> = Vec.new()
+    for key in ["put", "hmac", "aws_sigv4"] {
+        match v.get(key) {
+            Option.Some(_) => variants.push(key.clone()),
+            Option.None => {}
+        }
+    }
+    if variants.len() != 1u64 {
+        fail cfg_fail("$ctx: exactly one of put, hmac, aws_sigv4 required")
+    }
+    let variant: str = variants[0]
+    let attach: Attach = if variant == "put" {
+        Attach.Put { put: parse_put(req_value(v, "put", ctx)?, "$ctx.put")? }
+    } else if variant == "hmac" {
+        Attach.Hmac { hmac: parse_hmac(req_value(v, "hmac", ctx)?, "$ctx.hmac")? }
+    } else {
+        Attach.AwsSigV4 { creds: parse_aws_sigv4(req_value(v, "aws_sigv4", ctx)?, "$ctx.aws_sigv4")? }
+    }
+    AuthEntry { name, matcher, attach }
+}
+
+priv fn parse_gate_rule(v: toml.Value, ctx: str) -> GateRule fails { ConfigError } {
+    check_keys(v, ctx, ["host", "methods", "paths", "path_regex", "require_tls", "access_key_ids", "action", "stub"])?
+    let matcher: Match = parse_match_fields(v, ctx)?
+    let action_text: str = req_str(v, "action", ctx)?
+    if action_text == "allow" {
+        match v.get("stub") {
+            Option.Some(_) => fail cfg_fail("$ctx.stub: not allowed with action allow"),
+            Option.None => {}
+        }
+        return GateRule { matcher, action: GateAction.Allow }
+    }
+    if action_text == "stub" {
+        let stub_v: toml.Value = req_value(v, "stub", ctx)?
+        check_keys(stub_v, "$ctx.stub", ["status", "content_type", "body"])?
+        match stub_v.get_int("status") {
+            Option.Some(n) => {
+                if n < 100i64 || n > 599i64 {
+                    fail cfg_fail("$ctx.stub.status: invalid HTTP status")
+                }
+            }
+            Option.None => fail cfg_fail("$ctx.stub.status: missing or not an integer"),
+        }
+        let status: u16 = (stub_v.get_int("status") ?? 0i64).to_u16()
+        let content_type: str = req_str(stub_v, "content_type", "$ctx.stub")?
+        if content_type.len() == 0u64 { fail cfg_fail("$ctx.stub.content_type: must not be empty") }
+        let body: str = req_str(stub_v, "body", "$ctx.stub")?
+        return GateRule {
+            matcher,
+            action: GateAction.Stub { status, content_type, body },
+        }
+    }
+    fail cfg_fail("$ctx.action: expected allow or stub")
+}
+
+priv fn parse_gate(v: toml.Value) -> GateConfig fails { ConfigError } {
+    check_keys(v, "gate", ["warn", "default", "rule"])?
+    let warn: bool = opt_bool(v, "warn", false)
+    let default_text: str = opt_str(v, "default", "deny")
+    let default_allow: bool = if default_text == "deny" {
+        false
+    } else if default_text == "allow" {
+        true
+    } else {
+        fail cfg_fail("gate.default: expected deny or allow")
+    }
+    let raw: Vec<toml.Value> = opt_tables(v, "rule", "gate")?
+    let rules: Vec<GateRule> = Vec.new()
+    for i in 0..raw.len() {
+        rules.push(parse_gate_rule(raw[i], "gate.rule[${i}]")?)
+    }
+    GateConfig { warn, default_allow, rules }
 }
 
 priv fn parse_proxy(v: toml.Value) -> ProxyConfig fails { ConfigError } {
@@ -279,101 +826,30 @@ priv fn parse_log(v: toml.Value) -> LogConfig fails { ConfigError } {
     LogConfig { level: opt_str(v, "level", "info") }
 }
 
-priv fn parse_allowlist(v: toml.Value) -> AllowlistConfig fails { ConfigError } {
-    check_keys(v, "allowlist", ["warn", "rules"])?
-    AllowlistConfig {
-        warn: opt_bool(v, "warn", false),
-        rules: parse_rules_field(v, "rules", "allowlist")?,
-    }
-}
-
-priv fn parse_source(v: toml.Value, ctx: str) -> SecretSource fails { ConfigError } {
-    check_keys(v, ctx, ["type", "path", "ttl"])?
-    let kind: str = req_str(v, "type", ctx)?
-    if kind != "file" {
-        fail cfg_fail("$ctx.type: unsupported source type '$kind'")
-    }
-    let path: str = req_str(v, "path", ctx)?
-    if path.len() == 0u64 {
-        fail cfg_fail("$ctx.path: must not be empty")
-    }
-    let ttl_text: str = req_str(v, "ttl", ctx)?
-    let Option.Some(ttl_ms) = parse_duration_ms(ttl_text) else {
-        fail cfg_fail("$ctx.ttl: invalid duration '$ttl_text'")
-    }
-    SecretSource.File { path, ttl_ms }
-}
-
-priv fn parse_secret(v: toml.Value, ctx: str) -> SecretConfig fails { ConfigError } {
-    check_keys(v, ctx, ["name", "proxy_value", "match_headers", "require", "source", "rules"])?
-    SecretConfig {
-        name: req_str(v, "name", ctx)?,
-        proxy_value: req_str(v, "proxy_value", ctx)?,
-        match_headers: opt_str_vec(v, "match_headers", ctx)?,
-        require: opt_bool(v, "require", false),
-        source: parse_source(req_table(v, "source", ctx), "$ctx.source")?,
-        rules: parse_rules_field(v, "rules", ctx)?,
-    }
-}
-
-priv fn parse_gcp(v: toml.Value, ctx: str) -> GcpAuthConfig fails { ConfigError } {
-    check_keys(v, ctx, ["adc_path", "scopes", "rules"])?
-    GcpAuthConfig {
-        adc_path: req_str(v, "adc_path", ctx)?,
-        scopes: opt_str_vec(v, "scopes", ctx)?,
-        rules: parse_rules_field(v, "rules", ctx)?,
-    }
-}
-
-priv fn parse_aws(v: toml.Value, ctx: str) -> AwsAuthConfig fails { ConfigError } {
-    check_keys(v, ctx, ["sso_cache_dir", "sso_start_url", "sso_region", "account_id", "role_name", "rules", "session_name", "sso_oidc_url", "sso_portal_url"])?
-    AwsAuthConfig {
-        sso_cache_dir: req_str(v, "sso_cache_dir", ctx)?,
-        sso_start_url: req_str(v, "sso_start_url", ctx)?,
-        sso_region: req_str(v, "sso_region", ctx)?,
-        account_id: req_str(v, "account_id", ctx)?,
-        role_name: req_str(v, "role_name", ctx)?,
-        rules: parse_rules_field(v, "rules", ctx)?,
-        session_name: opt_str(v, "session_name", "heme-proxy"),
-        sso_oidc_url: opt_str(v, "sso_oidc_url", ""),
-        sso_portal_url: opt_str(v, "sso_portal_url", ""),
-    }
-}
-
 pub fn parse_config(text: str) -> Config fails { ConfigError } {
     let root: toml.Value = try {
         toml.parse(text)?
     } catch {
         toml.Error { line, col, msg } => fail cfg_fail("toml:${line}:${col}: $msg"),
     }
-    check_keys(root, "config", ["proxy", "tls", "metrics", "log", "allowlist", "secrets", "gcp_auth", "aws_auth"])?
-    let proxy: ProxyConfig = parse_proxy(req_table(root, "proxy", "config")?)?
-    let tls_cfg: TlsConfig = parse_tls(req_table(root, "tls", "config")?)?
-    let metrics: MetricsConfig = parse_metrics(req_table(root, "metrics", "config")?)?
+    check_keys(root, "config", ["proxy", "tls", "metrics", "log", "gate", "auth"])?
+    let proxy: ProxyConfig = parse_proxy(req_value(root, "proxy", "config")?)?
+    let tls_cfg: TlsConfig = parse_tls(req_value(root, "tls", "config")?)?
+    let metrics: MetricsConfig = parse_metrics(req_value(root, "metrics", "config")?)?
     let log: LogConfig = match root.get("log") {
         Option.Some(v) => parse_log(v)?,
         Option.None => LogConfig { level: "info" },
     }
-    let allowlist: AllowlistConfig = match root.get("allowlist") {
-        Option.Some(v) => parse_allowlist(v)?,
-        Option.None => AllowlistConfig { warn: false, rules: Vec.new() },
+    let gate: GateConfig = match root.get("gate") {
+        Option.Some(v) => parse_gate(v)?,
+        Option.None => GateConfig { warn: false, default_allow: false, rules: Vec.new() },
     }
-    let secrets_raw: Vec<toml.Value> = opt_tables(root, "secrets", "config")?
-    let gcp_raw: Vec<toml.Value> = opt_tables(root, "gcp_auth", "config")?
-    let aws_raw: Vec<toml.Value> = opt_tables(root, "aws_auth", "config")?
-    let secrets: Vec<SecretConfig> = Vec.new()
-    for i in 0..secrets_raw.len() {
-        secrets.push(parse_secret(secrets_raw[i], "secrets[${i}]")?)
+    let auth_raw: Vec<toml.Value> = opt_tables(root, "auth", "config")?
+    let auths: Vec<AuthEntry> = Vec.new()
+    for i in 0..auth_raw.len() {
+        auths.push(parse_auth(auth_raw[i], "auth[${i}]")?)
     }
-    let gcp_auth: Vec<GcpAuthConfig> = Vec.new()
-    for i in 0..gcp_raw.len() {
-        gcp_auth.push(parse_gcp(gcp_raw[i], "gcp_auth[${i}]")?)
-    }
-    let aws_auth: Vec<AwsAuthConfig> = Vec.new()
-    for i in 0..aws_raw.len() {
-        aws_auth.push(parse_aws(aws_raw[i], "aws_auth[${i}]")?)
-    }
-    let cfg: Config = Config { proxy, tls: tls_cfg, metrics, log, allowlist, secrets, gcp_auth, aws_auth }
+    let cfg: Config = Config { proxy, tls: tls_cfg, metrics, log, gate, auths }
     validate_config(cfg)?
     cfg
 }
@@ -393,11 +869,94 @@ priv fn valid_listen(addr: str, ctx: str) fails { ConfigError } {
     }
 }
 
-priv fn rule_covered(allow: Vec<Rule>, rule: Rule) -> bool {
-    for i in 0..allow.len() {
-        if host_covers(allow[i].host, rule.host) { return true }
+priv fn attach_is_signing(attach: Attach) -> bool {
+    match attach {
+        .Put { .. } => false,
+        .Hmac { .. } => true,
+        .AwsSigV4 { .. } => true,
     }
-    false
+}
+
+priv fn attach_is_value(attach: Attach) -> bool {
+    match attach {
+        .Put { .. } => true,
+        .Hmac { .. } => false,
+        .AwsSigV4 { .. } => false,
+    }
+}
+
+priv fn validate_secret_ref(ref: SecretRef, ctx: str) fails { ConfigError } {
+    match ref {
+        .Literal { text } => {
+            if text.len() == 0u64 { fail cfg_fail("$ctx: literal must not be empty") }
+        }
+        .File { path, ttl_ms } => {
+            if path.len() == 0u64 { fail cfg_fail("$ctx.file: must not be empty") }
+            if ttl_ms == 0u64 { fail cfg_fail("$ctx.ttl: must be > 0") }
+        }
+    }
+}
+
+priv fn validate_value(value: Value, ctx: str) fails { ConfigError } {
+    match value {
+        .Literal { text } => {
+            if text.len() == 0u64 { fail cfg_fail("$ctx.text: must not be empty") }
+        }
+        .File { path, ttl_ms } => {
+            if path.len() == 0u64 { fail cfg_fail("$ctx.path: must not be empty") }
+            if ttl_ms == 0u64 { fail cfg_fail("$ctx.ttl: must be > 0") }
+        }
+        .OAuth2 { grant: _, token_endpoint, client_id, client_secret, refresh_token, scopes } => {
+            if token_endpoint.len() == 0u64 {
+                fail cfg_fail("$ctx.token_endpoint: must not be empty")
+            }
+            if !std.text.starts_with(token_endpoint, "https://") {
+                fail cfg_fail("$ctx.token_endpoint: must be an https URL")
+            }
+            validate_secret_ref(client_id, "$ctx.client_id")?
+            validate_secret_ref(client_secret, "$ctx.client_secret")?
+            match refresh_token {
+                Option.Some(r) => validate_secret_ref(r, "$ctx.refresh_token")?,
+                Option.None => {}
+            }
+            for s in scopes {
+                if s.len() == 0u64 { fail cfg_fail("$ctx.scopes: empty scope") }
+            }
+        }
+        .Gcp { variant: _, adc_path, scopes } => {
+            if adc_path.len() == 0u64 { fail cfg_fail("$ctx.adc_path: must not be empty") }
+            if scopes.len() == 0u64 { fail cfg_fail("$ctx.scopes: must not be empty") }
+            for s in scopes {
+                if s.len() == 0u64 { fail cfg_fail("$ctx.scopes: empty scope") }
+            }
+        }
+    }
+}
+
+priv fn validate_attach(attach: Attach, ctx: str) fails { ConfigError } {
+    match attach {
+        .Put { put } => validate_value(put.value, "$ctx.put.source")?,
+        .Hmac { hmac: _ } => {}
+        .AwsSigV4 { creds } => match creds {
+            .Sso { config } => {
+                if config.cache_dir.len() == 0u64 || config.start_url.len() == 0u64 || config.reg.len() == 0u64 || config.account_id.len() == 0u64 || config.role_name.len() == 0u64 || config.session_name.len() == 0u64 {
+                    fail cfg_fail("$ctx.aws_sigv4.source: fields must not be empty")
+                }
+                if !std.text.starts_with(config.start_url, "https://") {
+                    fail cfg_fail("$ctx.aws_sigv4.source.start_url: must be an https URL")
+                }
+                if !valid_region(config.reg) {
+                    fail cfg_fail("$ctx.aws_sigv4.source.region: invalid region '${config.reg}'")
+                }
+                if config.oidc_url.len() > 0u64 && !std.text.starts_with(config.oidc_url, "https://") {
+                    fail cfg_fail("$ctx.aws_sigv4.source.oidc_url: must be an https URL")
+                }
+                if config.portal_url.len() > 0u64 && !std.text.starts_with(config.portal_url, "https://") {
+                    fail cfg_fail("$ctx.aws_sigv4.source.portal_url: must be an https URL")
+                }
+            }
+        }
+    }
 }
 
 pub fn validate_config(cfg: Config) fails { ConfigError } {
@@ -433,84 +992,25 @@ pub fn validate_config(cfg: Config) fails { ConfigError } {
     if cfg.tls.leaf_expiry_hours == 0u64 {
         fail cfg_fail("tls.leaf_expiry_hours: must be > 0")
     }
-    if !str_in(["debug", "info", "warn", "error"], cfg.log.level) {
+    if !in_fixed(["debug", "info", "warn", "error"], cfg.log.level) {
         fail cfg_fail("log.level: invalid level '${cfg.log.level}'")
     }
-    for i in 0..cfg.allowlist.rules.len() {
-        if !valid_host_pattern(cfg.allowlist.rules[i].host) {
-            fail cfg_fail("allowlist.rules[${i}].host: invalid host pattern")
-        }
-    }
-    for i in 0..cfg.secrets.len() {
-        let sec: SecretConfig = cfg.secrets[i]
-        if sec.name.len() == 0u64 {
-            fail cfg_fail("secrets[${i}].name: must not be empty")
+    for i in 0..cfg.auths.len() {
+        let a: AuthEntry = cfg.auths[i]
+        if a.name.len() == 0u64 {
+            fail cfg_fail("auth[${i}].name: must not be empty")
         }
         for j in 0..i {
-            if cfg.secrets[j].name == sec.name {
-                fail cfg_fail("secrets[${i}].name: duplicate name '${sec.name}'")
+            if cfg.auths[j].name == a.name {
+                fail cfg_fail("auth[${i}].name: duplicate name '${a.name}'")
             }
         }
-        if sec.proxy_value.len() == 0u64 {
-            fail cfg_fail("secrets[${i}].proxy_value: must not be empty")
-        }
-        for h in sec.match_headers {
-            if h.len() == 0u64 {
-                fail cfg_fail("secrets[${i}].match_headers: empty header name")
-            }
-        }
-        match sec.source {
-            .File { path, ttl_ms } => {
-                if path.len() == 0u64 {
-                    fail cfg_fail("secrets[${i}].source.path: must not be empty")
+        validate_attach(a.attach, "auth[${i}]")?
+        if attach_is_signing(a.attach) {
+            for j in i + 1u64..cfg.auths.len() {
+                if attach_is_value(cfg.auths[j].attach) && matches_overlap(a.matcher, cfg.auths[j].matcher) {
+                    fail cfg_fail("auth[${i}]: signing attach ordered before overlapping value entry auth[${j}]")
                 }
-                if ttl_ms == 0u64 {
-                    fail cfg_fail("secrets[${i}].source.ttl: must be > 0")
-                }
-            }
-        }
-        for r in sec.rules {
-            if !rule_covered(cfg.allowlist.rules, r) {
-                fail cfg_fail("secrets[${i}].rules: host '${r.host}' is not covered by the allowlist")
-            }
-        }
-    }
-    for i in 0..cfg.gcp_auth.len() {
-        let g: GcpAuthConfig = cfg.gcp_auth[i]
-        if g.adc_path.len() == 0u64 {
-            fail cfg_fail("gcp_auth[${i}].adc_path: must not be empty")
-        }
-        if g.scopes.len() == 0u64 {
-            fail cfg_fail("gcp_auth[${i}].scopes: must not be empty")
-        }
-        for s in g.scopes {
-            if s.len() == 0u64 {
-                fail cfg_fail("gcp_auth[${i}].scopes: empty scope")
-            }
-        }
-        for r in g.rules {
-            if !rule_covered(cfg.allowlist.rules, r) {
-                fail cfg_fail("gcp_auth[${i}].rules: host '${r.host}' is not covered by the allowlist")
-            }
-        }
-    }
-    for i in 0..cfg.aws_auth.len() {
-        let a: AwsAuthConfig = cfg.aws_auth[i]
-        if a.sso_cache_dir.len() == 0u64 || a.sso_start_url.len() == 0u64 || a.sso_region.len() == 0u64 || a.account_id.len() == 0u64 || a.role_name.len() == 0u64 || a.session_name.len() == 0u64 {
-            fail cfg_fail("aws_auth[${i}]: fields must not be empty")
-        }
-        if !valid_region(a.sso_region) {
-            fail cfg_fail("aws_auth[${i}].sso_region: invalid region '${a.sso_region}'")
-        }
-        if a.sso_oidc_url.len() > 0u64 && !std.text.starts_with(a.sso_oidc_url, "https://") {
-            fail cfg_fail("aws_auth[${i}].sso_oidc_url: must be an https URL")
-        }
-        if a.sso_portal_url.len() > 0u64 && !std.text.starts_with(a.sso_portal_url, "https://") {
-            fail cfg_fail("aws_auth[${i}].sso_portal_url: must be an https URL")
-        }
-        for r in a.rules {
-            if !rule_covered(cfg.allowlist.rules, r) {
-                fail cfg_fail("aws_auth[${i}].rules: host '${r.host}' is not covered by the allowlist")
             }
         }
     }

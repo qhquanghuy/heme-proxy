@@ -406,12 +406,12 @@ pub fn leaf_for_pattern(
     }
 }
 
-/// Distinct literal/wildcard allowlist hosts in first-seen order; `*` is skipped because no
+/// Distinct literal/wildcard gate hosts in first-seen order; `*` is skipped because no
 /// single certificate can cover every host.
-pub fn distinct_hosts(rules: Vec<Rule>) -> Vec<str> {
+pub fn distinct_hosts(rules: Vec<Match>) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     for i in 0..rules.len() {
-        let host: str = rules[i].host
+        let host: str = rules[i].host.label()
         if host == "*" { continue }
         let seen: bool = for j in 0..out.len() { if out[j] == host { break true } } else { false }
         if !seen { out.push(host.clone()) }

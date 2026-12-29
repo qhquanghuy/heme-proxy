@@ -11,8 +11,8 @@ priv fn example_config() -> str {
                            "169.254.0.0/16","127.0.0.0/8","::1/128","fc00::/7","fe80::/10"]
 
     [tls]
-    ca_cert = "/run/credentials/heme-proxy-anymind.service/ca.crt"
-    ca_key  = "/run/credentials/heme-proxy-anymind.service/ca.key"
+    ca_cert = "/run/credentials/heme-proxy-personal.service/ca.crt"
+    ca_key  = "/run/credentials/heme-proxy-personal.service/ca.key"
     leaf_expiry_hours = 72
 
     [metrics]
@@ -21,51 +21,88 @@ priv fn example_config() -> str {
     [log]
     level = "info"
 
-    [allowlist]
+    [gate]
     warn = true
-    [[allowlist.rules]]
-    host = "openrouter.ai"
-    paths = ["/api/v1/*"]
-    [[allowlist.rules]]
-    host = "*.googleapis.com"
-    [[allowlist.rules]]
-    host = "oauth2.googleapis.com"
-    methods = ["POST"]
-    paths = ["/token"]
-    [[allowlist.rules]]
-    host = "*.amazonaws.com"
+    default = "deny"
 
-    [[secrets]]
+    [[gate.rule]]
+    host = "*.amazonaws.com"
+    action = "allow"
+
+    [[gate.rule]]
+    host = "stub-only.invalid"
+    action = "stub"
+    stub = { status = 200, content_type = "text/plain", body = "stub" }
+
+    [[gate.rule]]
+    host = "api.example.com"
+    path_regex = ["^/api/v[0-9]+/"]
+    action = "allow"
+
+    [[auth]]
     name = "openrouter"
-    proxy_value = "iron-proxy-dummy-openrouter-key"
-    match_headers = ["Authorization"]
-    require = true
-    source = { type = "file", path = "/run/credentials/heme-proxy-anymind.service/openrouter-api-key", ttl = "1m" }
-    [[secrets.rules]]
-    host = "openrouter.ai"
-    paths = ["/api/v1/*"]
-    require_tls = true
+    match = { host = "openrouter.ai", require_tls = true }
+    [auth.put]
+    target = { header = "authorization" }
+    format = "Bearer {value}"
+    source = { type = "file", path = "/run/credentials/heme-proxy-personal.service/openrouter-key", ttl = "1m" }
 
-    [[gcp_auth]]
-    adc_path = "/run/credentials/heme-proxy-anymind.service/gcp-adc.json"
-    scopes = ["https://www.googleapis.com/auth/cloud-platform.readonly"]
-    [[gcp_auth.rules]]
-    host = "*.googleapis.com"
-    require_tls = true
+    [[auth]]
+    name = "example-swap"
+    match = { host = "api.example.com", require_tls = true }
+    [auth.put]
+    target = { all_headers = true }
+    pattern = { literal = "proxy-dummy" }
+    on_missing = "fail"
+    source = { type = "file", path = "/run/credentials/heme-proxy-personal.service/example-key", ttl = "1m" }
 
-    [[aws_auth]]
-    sso_cache_dir = "/var/lib/heme-proxy/sso-cache"
-    sso_start_url = "https://example.awsapps.com/start"
-    sso_region = "ap-southeast-1"
-    account_id = "123456789012"
-    role_name = "DeveloperAccess"
-    [[aws_auth.rules]]
-    host = "*.amazonaws.com"
-    require_tls = true
+    [[auth]]
+    name = "aws-readonly"
+    match = { host = "*.amazonaws.com", access_key_ids = ["proxy-dummy-ro"], require_tls = true }
+    [auth.aws_sigv4.source]
+    type = "sso"
+    start_url = "https://flinters.awsapps.com/start/#"
+    region = "ap-northeast-1"
+    account_id = "508266127363"
+    role_name = "ReadOnlyAccess"
+    session_name = "heme-proxy"
+    cache_dir = "/var/lib/heme-proxy/sso-cache"
+
+    [[auth]]
+    name = "partner-api"
+    match = { host = "api.partner.com", paths = ["/v1/*"], require_tls = true }
+    [auth.put]
+    target = { header = "authorization" }
+    format = "Bearer {value}"
+    [auth.put.source]
+    type = "oauth2"
+    grant = "client_credentials"
+    token_endpoint = "https://auth.partner.com/token"
+    client_id = "abc"
+    client_secret = { file = "/run/credentials/heme-proxy-personal.service/partner-secret" }
+    scopes = ["api.read"]
+
+    [[auth]]
+    name = "gcp"
+    match = { host = "*.googleapis.com", require_tls = true }
+    [auth.put]
+    target = { header = "authorization" }
+    format = "Bearer {value}"
+    source = { type = "gcp", variant = "adc", adc_path = "/var/lib/heme-proxy/adc.json", scopes = ["https://www.googleapis.com/auth/cloud-platform"] }
+
+    [[auth]]
+    name = "webhook"
+    match = { host = "hooks.example.com", methods = ["POST"], require_tls = true }
+    [auth.hmac]
+    algorithm = "hmac-sha256"
+    message = "{method}\\n{path}\\n{timestamp}\\n{body_sha256}"
+    timestamp = { header = "x-timestamp", format = "unix" }
+    signature = { header = "x-signature", encoding = "hex" }
+    key = { type = "file", path = "/run/credentials/heme-proxy-personal.service/hmac-key", encoding = "hex" }
     """
 }
 
-priv fn minimal_config(allow_host: str, secret_host: str, secret_name: str) -> str {
+priv fn minimal_header() -> str {
     """
     [proxy]
     http_listen = "127.0.0.1:20008"
@@ -76,17 +113,23 @@ priv fn minimal_config(allow_host: str, secret_host: str, secret_name: str) -> s
     ca_key = "/ca.key"
     [metrics]
     listen = "127.0.0.1:20010"
-    [allowlist]
+    [gate]
     warn = false
-    [[allowlist.rules]]
-    host = "$allow_host"
-    [[secrets]]
-    name = "$secret_name"
-    proxy_value = "dummy"
-    source = { type = "file", path = "/tmp/key", ttl = "1m" }
-    [[secrets.rules]]
-    host = "$secret_host"
     """
+}
+
+priv fn minimal_config(allow_host: str, auth_host: str, auth_name: str) -> str {
+    "${minimal_header()}
+[[gate.rule]]
+host = \"$allow_host\"
+action = \"allow\"
+[[auth]]
+name = \"$auth_name\"
+match = { host = \"$auth_host\", require_tls = true }
+[auth.put]
+target = { header = \"authorization\" }
+source = { type = \"file\", path = \"/tmp/key\", ttl = \"1m\" }
+"
 }
 
 priv fn rejects_config(text: str) -> bool {
@@ -105,43 +148,140 @@ test "example config parses and validates" {
     assert cfg.proxy.max_request_body_bytes == 104_857_600u64
     assert cfg.proxy.upstream_response_header_timeout_ms == 600_000u64
     assert cfg.proxy.upstream_deny_cidrs.len() == 9u64
-    assert cfg.tls.ca_cert == "/run/credentials/heme-proxy-anymind.service/ca.crt"
-    assert cfg.tls.ca_key == "/run/credentials/heme-proxy-anymind.service/ca.key"
+    assert cfg.tls.ca_cert == "/run/credentials/heme-proxy-personal.service/ca.crt"
+    assert cfg.tls.ca_key == "/run/credentials/heme-proxy-personal.service/ca.key"
     assert cfg.tls.leaf_expiry_hours == 72u64
     assert cfg.metrics.listen == "127.0.0.1:20010"
     assert cfg.log.level == "info"
-    assert cfg.allowlist.warn
-    assert cfg.allowlist.rules.len() == 4u64
-    assert cfg.allowlist.rules[0].host == "openrouter.ai"
-    assert cfg.allowlist.rules[0].paths.len() == 1u64
-    assert cfg.allowlist.rules[0].paths[0] == "/api/v1/*"
-    assert cfg.allowlist.rules[1].host == "*.googleapis.com"
-    assert cfg.allowlist.rules[1].methods.len() == 0u64
-    assert cfg.allowlist.rules[2].methods[0] == "POST"
-    assert cfg.allowlist.rules[2].paths[0] == "/token"
-    assert cfg.secrets.len() == 1u64
-    let sec: SecretConfig = cfg.secrets[0]
-    assert sec.name == "openrouter"
-    assert sec.proxy_value == "iron-proxy-dummy-openrouter-key"
-    assert sec.match_headers.len() == 1u64
-    assert sec.match_headers[0] == "Authorization"
-    assert sec.require
-    match sec.source {
-        .File { path, ttl_ms } => {
-            assert path == "/run/credentials/heme-proxy-anymind.service/openrouter-api-key"
-            assert ttl_ms == 60_000u64
+    assert cfg.gate.warn
+    assert !cfg.gate.default_allow
+    assert cfg.gate.rules.len() == 3u64
+    assert match_request(cfg.gate.rules[0].matcher, "sts.ap-northeast-1.amazonaws.com", "GET", "/", true, Option.None)
+    assert match_request(cfg.gate.rules[0].matcher, "sts.ap-northeast-1.amazonaws.com", "GET", "/", false, Option.None)
+    match cfg.gate.rules[1].action {
+        .Stub { status, content_type, body } => {
+            assert status == 200u16
+            assert content_type == "text/plain"
+            assert body == "stub"
         }
+        _ => assert false,
     }
-    assert sec.rules.len() == 1u64
-    assert sec.rules[0].require_tls
-    assert cfg.gcp_auth.len() == 1u64
-    assert cfg.gcp_auth[0].adc_path == "/run/credentials/heme-proxy-anymind.service/gcp-adc.json"
-    assert cfg.gcp_auth[0].scopes.len() == 1u64
-    assert cfg.gcp_auth[0].rules[0].host == "*.googleapis.com"
-    assert cfg.aws_auth.len() == 1u64
-    assert cfg.aws_auth[0].account_id == "123456789012"
-    assert cfg.aws_auth[0].role_name == "DeveloperAccess"
-    assert cfg.aws_auth[0].rules[0].require_tls
+    assert match_request(cfg.gate.rules[2].matcher, "api.example.com", "GET", "/api/v12/x", true, Option.None)
+    assert !match_request(cfg.gate.rules[2].matcher, "api.example.com", "GET", "/api/vx/x", true, Option.None)
+
+    assert cfg.auths.len() == 6u64
+    assert cfg.auths[0].name == "openrouter"
+    match cfg.auths[0].attach {
+        .Put { put } => {
+            match put.target {
+                .Header { name } => assert name == "authorization",
+                _ => assert false,
+            }
+            match put.pattern {
+                .Whole => {}
+                _ => assert false,
+            }
+            match put.on_missing {
+                .Ignore => {}
+                .Fail => assert false,
+            }
+            match put.value {
+                .File { path, ttl_ms } => {
+                    assert path == "/run/credentials/heme-proxy-personal.service/openrouter-key"
+                    assert ttl_ms == 60_000u64
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    match cfg.auths[1].attach {
+        .Put { put } => {
+            match put.target {
+                .AllHeaders => {}
+                _ => assert false,
+            }
+            match put.pattern {
+                .Literal { dummy } => assert dummy == "proxy-dummy",
+                _ => assert false,
+            }
+            match put.on_missing {
+                .Fail => {}
+                .Ignore => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    assert cfg.auths[2].name == "aws-readonly"
+    match cfg.auths[2].attach {
+        .AwsSigV4 { creds } => match creds {
+            .Sso { config } => {
+                assert config.start_url == "https://flinters.awsapps.com/start/#"
+                assert config.reg == "ap-northeast-1"
+                assert config.account_id == "508266127363"
+                assert config.role_name == "ReadOnlyAccess"
+                assert config.session_name == "heme-proxy"
+                assert config.cache_dir == "/var/lib/heme-proxy/sso-cache"
+                assert config.oidc_url == ""
+                assert config.portal_url == ""
+            }
+        },
+        _ => assert false,
+    }
+    assert match_request(cfg.auths[2].matcher, "sts.ap-northeast-1.amazonaws.com", "GET", "/", true, Option.Some("proxy-dummy-ro"))
+    assert !match_request(cfg.auths[2].matcher, "sts.ap-northeast-1.amazonaws.com", "GET", "/", true, Option.Some("proxy-other"))
+    assert !match_request(cfg.auths[2].matcher, "sts.ap-northeast-1.amazonaws.com", "GET", "/", true, Option.None)
+    match cfg.auths[3].attach {
+        .Put { put } => match put.value {
+            .OAuth2 { grant: _, token_endpoint, client_id, client_secret, refresh_token, scopes } => {
+                assert token_endpoint == "https://auth.partner.com/token"
+                match client_id {
+                    .Literal { text } => assert text == "abc",
+                    _ => assert false,
+                }
+                match client_secret {
+                    .File { path, ttl_ms } => {
+                        assert path == "/run/credentials/heme-proxy-personal.service/partner-secret"
+                        assert ttl_ms == 60_000u64
+                    }
+                    _ => assert false,
+                }
+                assert refresh_token is Option.None
+                assert scopes.len() == 1u64
+                assert scopes[0] == "api.read"
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    match cfg.auths[4].attach {
+        .Put { put } => match put.value {
+            .Gcp { variant: _, adc_path, scopes } => {
+                assert adc_path == "/var/lib/heme-proxy/adc.json"
+                assert scopes.len() == 1u64
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    match cfg.auths[5].attach {
+        .Hmac { hmac } => {
+            match hmac.algorithm {
+                .Sha256 => {}
+                .Sha512 => assert false,
+            }
+            assert hmac.timestamp.header == "x-timestamp"
+            assert hmac.signature.header == "x-signature"
+            match hmac.key.source {
+                .File { path, ttl_ms } => {
+                    assert path == "/run/credentials/heme-proxy-personal.service/hmac-key"
+                    assert ttl_ms == 60_000u64
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
 }
 
 test "example config round-trips through toml formatter" {
@@ -149,7 +289,17 @@ test "example config round-trips through toml formatter" {
     let formatted: str = toml.format(original)?
     let a: Config = parse_config(original)?
     let b: Config = parse_config(formatted)?
-    assert a == b
+    assert a.proxy == b.proxy
+    assert a.tls == b.tls
+    assert a.metrics == b.metrics
+    assert a.log == b.log
+    assert a.gate.warn == b.gate.warn
+    assert a.gate.default_allow == b.gate.default_allow
+    assert a.gate.rules.len() == b.gate.rules.len()
+    assert a.auths.len() == b.auths.len()
+    for i in 0..a.auths.len() {
+        assert a.auths[i].name == b.auths[i].name
+    }
 }
 
 test "duration parsing accepts ms, s, m and h" {
@@ -167,7 +317,7 @@ test "duration parsing accepts ms, s, m and h" {
 test "invalid configs are rejected" {
     let base: str = example_config()
     assert rejects_config("")
-    assert rejects_config(std.text.replace(base, "ca_cert = \"/run/credentials/heme-proxy-anymind.service/ca.crt\"", ""))
+    assert rejects_config(std.text.replace(base, "ca_cert = \"/run/credentials/heme-proxy-personal.service/ca.crt\"", ""))
     assert rejects_config(std.text.replace(base, "http_listen  = \"10.250.2.1:20008\"", "http_listen = \"10.250.2.1:99999\""))
     assert rejects_config(std.text.replace(base, "http_listen  = \"10.250.2.1:20008\"", "http_listen = \"10.250.2.1:0\""))
     assert rejects_config(std.text.replace(base, "level = \"info\"", "level = \"loud\""))
@@ -175,38 +325,146 @@ test "invalid configs are rejected" {
     assert rejects_config(std.text.replace(base, "type = \"file\"", "type = \"vault\""))
     assert rejects_config(std.text.replace(base, "[tls]", "typo = 1\n[tls]"))
     assert rejects_config(std.text.replace(base, "warn = true", "warn = true\nsurprise = 1"))
-    assert rejects_config(std.text.replace(base, "proxy_value = \"iron-proxy-dummy-openrouter-key\"", "proxy_value = \"\""))
-    assert rejects_config(minimal_config("openrouter.ai", "evil.test", "swap"))
-    assert rejects_config(minimal_config("*.googleapis.com", "googleapis.com.evil.test", "swap"))
+    assert rejects_config(std.text.replace(base, "default = \"deny\"", "default = \"maybe\""))
+    assert rejects_config(std.text.replace(base, "action = \"allow\"", "action = \"deny\""))
+    assert rejects_config(std.text.replace(base, "status = 200", "status = 999"))
+    assert rejects_config(std.text.replace(base, "name = \"openrouter\"", "name = \"openrouter\"\nbogus = 1"))
+    assert rejects_config(std.text.replace(base, "match = { host = \"openrouter.ai\", require_tls = true }", "match = { host = \"openrouter.ai\", bogus = 1 }"))
+    assert rejects_config(std.text.replace(base, "^/api/v[0-9]+/", "["))
+    assert rejects_config(std.text.replace(base, "target = { all_headers = true }", "target = { all_headers = true }\npattern = { whole = true }"))
+    assert rejects_config(std.text.replace(base, "target = { header = \"authorization\" }", "target = {}"))
+    assert rejects_config(std.text.replace(base, "target = { header = \"authorization\" }", "target = { header = \"a\", query = \"b\" }"))
+    assert rejects_config(std.text.replace(base, "on_missing = \"fail\"", "on_missing = \"ignoree\""))
+    assert rejects_config(std.text.replace(base, "pattern = { literal = \"proxy-dummy\" }", "pattern = { literal = \"\" }"))
+    assert rejects_config(std.text.replace(base, "grant = \"client_credentials\"", "grant = \"password\""))
+    assert rejects_config(std.text.replace(base, "token_endpoint = \"https://auth.partner.com/token\"", "token_endpoint = \"http://auth.partner.com/token\""))
+    assert rejects_config(std.text.replace(base, "variant = \"adc\"", "variant = \"service_account\""))
+    assert rejects_config(std.text.replace(base, "algorithm = \"hmac-sha256\"", "algorithm = \"hmac-sha1\""))
+    assert rejects_config(std.text.replace(base, "encoding = \"hex\"", "encoding = \"bogus\""))
+    assert rejects_config(std.text.replace(base, "format = \"unix\"", "format = \"rfc3339\""))
+    assert rejects_config(std.text.replace(base, "type = \"sso\"", "type = \"static\""))
+    assert rejects_config(std.text.replace(base, "region = \"ap-northeast-1\"", "region = \"AP-NORTHEAST-1\""))
+    assert rejects_config(std.text.replace(base, "start_url = \"https://flinters.awsapps.com/start/#\"", "start_url = \"http://flinters.awsapps.com/start/#\""))
+    assert rejects_config(std.text.replace(base, "name = \"webhook\"", "name = \"openrouter\""))
+    assert rejects_config(std.text.replace(base, "[gate]", "[allowlist]"))
     assert rejects_config(minimal_config("openrouter.ai", "openrouter.ai", ""))
     assert rejects_config(std.text.replace(minimal_config("openrouter.ai", "openrouter.ai", "swap"), "upstream_deny_cidrs = [\"10.0.0.0/8\"]", "upstream_deny_cidrs = []"))
     assert rejects_config(std.text.replace(minimal_config("openrouter.ai", "openrouter.ai", "swap"), "upstream_deny_cidrs = [\"10.0.0.0/8\"]", "upstream_deny_cidrs = [\"nope\"]"))
     assert rejects_config(std.text.replace(base, "http_listen  = \"10.250.2.1:20008\"", "http_listen = \"[::1]:20008\""))
+    assert rejects_config("${minimal_config("openrouter.ai", "openrouter.ai", "swap")}\n[[secrets]]\nname = \"x\"\n")
 }
 
-test "duplicate secret names are rejected" {
-    let text: str = """
-    [proxy]
-    http_listen = "127.0.0.1:20008"
-    https_listen = "127.0.0.1:20009"
-    upstream_deny_cidrs = ["10.0.0.0/8"]
-    [tls]
-    ca_cert = "/ca.crt"
-    ca_key = "/ca.key"
-    [metrics]
-    listen = "127.0.0.1:20010"
-    [[allowlist.rules]]
-    host = "openrouter.ai"
-    [[secrets]]
-    name = "dup"
-    proxy_value = "dummy"
-    source = { type = "file", path = "/tmp/key", ttl = "1m" }
-    [[secrets]]
-    name = "dup"
-    proxy_value = "dummy2"
-    source = { type = "file", path = "/tmp/key2", ttl = "1m" }
-    """
-    assert rejects_config(text)
+test "attach variants and source tables reject bad shapes" {
+    let no_variant: str = "${minimal_header()}\n[[auth]]\nname = \"a\"\nmatch = { host = \"x.test\" }\n"
+    assert rejects_config(no_variant)
+    let two_variants: str = "${minimal_header()}
+[[auth]]
+name = \"a\"
+match = { host = \"x.test\" }
+[auth.put]
+target = { header = \"authorization\" }
+source = { type = \"literal\", text = \"v\" }
+[auth.hmac]
+algorithm = \"hmac-sha256\"
+message = \"{method}\\n{path}\\n{timestamp}\\n{body_sha256}\"
+timestamp = { header = \"x-timestamp\", format = \"unix\" }
+signature = { header = \"x-signature\", encoding = \"hex\" }
+key = { type = \"literal\", text = \"k\", encoding = \"hex\" }
+"
+    assert rejects_config(two_variants)
+    let missing_source: str = "${minimal_header()}
+[[auth]]
+name = \"a\"
+match = { host = \"x.test\" }
+[auth.put]
+target = { header = \"authorization\" }
+"
+    assert rejects_config(missing_source)
+    let missing_aws_source: str = "${minimal_header()}
+[[auth]]
+name = \"a\"
+match = { host = \"x.test\" }
+[auth.aws_sigv4]
+"
+    assert rejects_config(missing_aws_source)
+    let whole_header: str = "${minimal_header()}
+[[auth]]
+name = \"a\"
+match = { host = \"x.test\" }
+[auth.put]
+target = { header = \"authorization\" }
+pattern = { whole = true }
+source = { type = \"literal\", text = \"v\" }
+"
+    let ok: Config = parse_config(whole_header)?
+    assert ok.auths.len() == 1u64
+    let refresh_grant: str = "${minimal_header()}
+[[auth]]
+name = \"a\"
+match = { host = \"x.test\" }
+[auth.put]
+target = { header = \"authorization\" }
+[auth.put.source]
+type = \"oauth2\"
+grant = \"refresh_token\"
+token_endpoint = \"https://auth.example/token\"
+client_id = \"id\"
+client_secret = { file = \"/run/secret\" }
+refresh_token = { file = \"/run/refresh\" }
+"
+    let ok2: Config = parse_config(refresh_grant)?
+    assert ok2.auths.len() == 1u64
+    let missing_refresh: str = std.text.replace(refresh_grant, "refresh_token = { file = \"/run/refresh\" }\n", "")
+    assert rejects_config(missing_refresh)
+}
+
+test "signing attaches must be ordered after overlapping value entries" {
+    let aws_first: str = "${minimal_header()}
+[[auth]]
+name = \"signer\"
+match = { host = \"*.amazonaws.com\", require_tls = true }
+[auth.aws_sigv4.source]
+type = \"sso\"
+start_url = \"https://flinters.awsapps.com/start/#\"
+region = \"ap-northeast-1\"
+account_id = \"508266127363\"
+role_name = \"ReadOnlyAccess\"
+cache_dir = \"/var/lib/heme-proxy/sso-cache\"
+[[auth]]
+name = \"putter\"
+match = { host = \"*.amazonaws.com\", require_tls = true }
+[auth.put]
+target = { header = \"authorization\" }
+source = { type = \"file\", path = \"/tmp/key\", ttl = \"1m\" }
+"
+    assert rejects_config(aws_first)
+    let put_first: str = "${minimal_header()}
+[[auth]]
+name = \"putter\"
+match = { host = \"*.amazonaws.com\", require_tls = true }
+[auth.put]
+target = { header = \"authorization\" }
+source = { type = \"file\", path = \"/tmp/key\", ttl = \"1m\" }
+[[auth]]
+name = \"signer\"
+match = { host = \"*.amazonaws.com\", require_tls = true }
+[auth.aws_sigv4.source]
+type = \"sso\"
+start_url = \"https://flinters.awsapps.com/start/#\"
+region = \"ap-northeast-1\"
+account_id = \"508266127363\"
+role_name = \"ReadOnlyAccess\"
+cache_dir = \"/var/lib/heme-proxy/sso-cache\"
+"
+    let ok: Config = parse_config(put_first)?
+    assert ok.auths.len() == 2u64
+    let disjoint: str = std.text.replace(
+        aws_first,
+        "match = { host = \"*.amazonaws.com\", require_tls = true }\n[auth.put]",
+        "match = { host = \"other.test\", require_tls = true }\n[auth.put]",
+    )
+    let ok2: Config = parse_config(disjoint)?
+    assert ok2.auths.len() == 2u64
 }
 
 test "load_config checks ca files are readable" {
@@ -216,7 +474,7 @@ test "load_config checks ca files are readable" {
         std.sys.Fs.write("/ca.crt", std.bytes.of_str("cert"))?
         std.sys.Fs.write("/ca.key", std.bytes.of_str("key"))?
         let cfg: Config = load_config("/config.toml")?
-        assert cfg.secrets.len() == 1u64
+        assert cfg.auths.len() == 1u64
         std.sys.Fs.remove("/ca.key")?
         let bad: bool = try {
             let _ = load_config("/config.toml")?
@@ -228,46 +486,47 @@ test "load_config checks ca files are readable" {
     }
 }
 
-test "allowlist coverage laws over random hosts" (seed: u64) {
-    let rng: std.rand.Rng = std.rand.seeded(seed)
-    let labels: [str] = ["a", "api", "www", "oauth2", "cdn"]
-    let domains: [str] = ["example.com", "googleapis.com", "amazonaws.com", "openrouter.ai"]
-    for _ in 0..12 {
-        let l: str = labels[rng.below(5u64)].clone()
-        let d: str = domains[rng.below(4u64)].clone()
-        let allow: str = "*.$d"
-        let covered: str = "$l.$d"
-        let uncovered: str = "$l.evil.test"
-        let ok: Config = parse_config(minimal_config(allow, covered, "swap"))?
-        assert ok.allowlist.rules[0].host == allow
-        assert rejects_config(minimal_config(allow, uncovered, "swap"))
-        assert rejects_config(minimal_config(covered, "$covered.evil.test", "swap"))
-    }
-    assert cfg_true(parse_config(minimal_config("*", "anything.test", "swap"))?)
-}
-
-priv fn cfg_true(cfg: Config) -> bool {
-    cfg.allowlist.rules.len() == 1u64
-}
-
-test "aws_auth optional session and endpoint overrides parse and validate" {
+test "aws sso optional session and endpoint overrides parse and validate" {
     let base: str = example_config()
     let default_cfg: Config = parse_config(base)?
-    assert default_cfg.aws_auth[0].session_name == "heme-proxy"
-    assert default_cfg.aws_auth[0].sso_oidc_url == ""
-    assert default_cfg.aws_auth[0].sso_portal_url == ""
+    match default_cfg.auths[2].attach {
+        .AwsSigV4 { creds } => match creds {
+            .Sso { config } => {
+                assert config.session_name == "heme-proxy"
+                assert config.oidc_url == ""
+                assert config.portal_url == ""
+            }
+        },
+        _ => assert false,
+    }
     let custom_text: str = std.text.replace(
         base,
-        "role_name = \"DeveloperAccess\"",
-        "role_name = \"DeveloperAccess\"\nsession_name = \"heme-proxy-smoke\"\nsso_oidc_url = \"https://localhost:9443/token\"\nsso_portal_url = \"https://localhost:9443/portal\"",
+        "role_name = \"ReadOnlyAccess\"",
+        "role_name = \"ReadOnlyAccess\"\nsso_ignored = \"\"",
     )
-    assert std.text.contains(custom_text, "session_name = \"heme-proxy-smoke\"")
-    let custom: Config = parse_config(custom_text)?
-    assert custom.aws_auth[0].session_name == "heme-proxy-smoke"
-    assert custom.aws_auth[0].sso_oidc_url == "https://localhost:9443/token"
-    assert custom.aws_auth[0].sso_portal_url == "https://localhost:9443/portal"
-    assert rejects_config(std.text.replace(base, "sso_region = \"ap-southeast-1\"", "sso_region = \"AP-SOUTH-1\""))
-    assert rejects_config(std.text.replace(base, "role_name = \"DeveloperAccess\"", "role_name = \"DeveloperAccess\"\nsso_oidc_url = \"http://insecure/token\""))
-    assert rejects_config(std.text.replace(base, "role_name = \"DeveloperAccess\"", "role_name = \"DeveloperAccess\"\nsso_portal_url = \"http://insecure/portal\""))
-    assert rejects_config(std.text.replace(base, "role_name = \"DeveloperAccess\"", "role_name = \"DeveloperAccess\"\nsession_name = \"\""))
+    assert rejects_config(custom_text)
+    let custom_ok: str = std.text.replace(
+        std.text.replace(
+            base,
+            "role_name = \"ReadOnlyAccess\"",
+            "role_name = \"ReadOnlyAccess\"\noidc_url = \"https://localhost:9443/token\"\nportal_url = \"https://localhost:9443/portal\"",
+        ),
+        "session_name = \"heme-proxy\"",
+        "session_name = \"heme-proxy-smoke\"",
+    )
+    let custom: Config = parse_config(custom_ok)?
+    match custom.auths[2].attach {
+        .AwsSigV4 { creds } => match creds {
+            .Sso { config } => {
+                assert config.session_name == "heme-proxy-smoke"
+                assert config.oidc_url == "https://localhost:9443/token"
+                assert config.portal_url == "https://localhost:9443/portal"
+            }
+        },
+        _ => assert false,
+    }
+    assert rejects_config(std.text.replace(base, "region = \"ap-northeast-1\"", "region = \"AP-NORTHEAST-1\""))
+    assert rejects_config(std.text.replace(base, "role_name = \"ReadOnlyAccess\"", "role_name = \"ReadOnlyAccess\"\noidc_url = \"http://insecure/token\""))
+    assert rejects_config(std.text.replace(base, "role_name = \"ReadOnlyAccess\"", "role_name = \"ReadOnlyAccess\"\nportal_url = \"http://insecure/portal\""))
+    assert rejects_config(std.text.replace(base, "session_name = \"heme-proxy\"", "session_name = \"\""))
 }

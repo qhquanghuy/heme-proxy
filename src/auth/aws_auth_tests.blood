@@ -1,21 +1,25 @@
 namespace heme_proxy;
 
-priv fn aws_test_cfg(host: str, paths: Vec<str>, require_tls: bool) -> AwsAuthConfig {
-    AwsAuthConfig {
-        sso_cache_dir: "",
-        sso_start_url: "https://example.awsapps.com/start",
-        sso_region: "ap-southeast-1",
+priv fn aws_test_sso() -> AwsSsoConfig {
+    AwsSsoConfig {
+        cache_dir: "",
+        start_url: "https://example.awsapps.com/start",
+        reg: "ap-southeast-1",
         account_id: "123456789012",
         role_name: "DeveloperAccess",
-        rules: [Rule {
-            host: host.clone(),
-            methods: Vec.new(),
-            paths: paths.clone(),
-            require_tls,
-        }],
-        session_name: "heme-proxy",
-        sso_oidc_url: "",
-        sso_portal_url: "",
+    }
+}
+
+priv fn aws_entry(
+    host: str,
+    paths: Vec<str>,
+    require_tls: bool,
+    key_ids: Vec<str>,
+) -> AuthEntry fails { ConfigError } {
+    AuthEntry {
+        name: "aws-test",
+        matcher: compile_match(host, Vec.new(), paths, Vec.new(), require_tls, key_ids)?,
+        attach: Attach.AwsSigV4 { creds: AwsCreds.Sso { config: aws_test_sso() } },
     }
 }
 
@@ -26,6 +30,10 @@ priv fn aws_test_creds(key: str, secret: str, token: str) -> AwsCredentials {
         session_token: token.clone(),
         expires_at_ms: 4_102_444_800_000u64,
     }
+}
+
+priv fn aws_test_auth(key_id: str) -> str {
+    "AWS4-HMAC-SHA256 Credential=${key_id}/20150830/ap-southeast-1/execute-api/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000"
 }
 
 priv fn aws_test_req(host: str, path: str, tls: bool) -> Req {
@@ -39,22 +47,48 @@ priv fn aws_test_req(host: str, path: str, tls: bool) -> Req {
         headers: [
             Header { name: "Host", value: host.clone() },
             Header { name: "X-Amz-Date", value: "20150830T123600Z" },
-            Header {
-                name: "Authorization",
-                value: "AWS4-HMAC-SHA256 Credential=proxy-dummy/20150830/ap-southeast-1/execute-api/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000",
-            },
+            Header { name: "Authorization", value: aws_test_auth("proxy-dummy") },
         ],
         body: Vec.new(),
     }
 }
 
-test "aws_auth re-signs matching requests and leaves others untouched" {
-    let cfg: Vec<AwsAuthConfig> = [aws_test_cfg("*.amazonaws.com", Vec.new(), true)]
+priv fn aws_signed_req(host: str, path: str, tls: bool, key_id: str) -> Req {
+    Req {
+        host: host.clone(),
+        method: "GET",
+        path: path.clone(),
+        port: if tls { 443u16 } else { 80u16 },
+        query: "",
+        tls,
+        headers: [
+            Header { name: "Host", value: host.clone() },
+            Header { name: "X-Amz-Date", value: "20150830T123600Z" },
+            Header { name: "Authorization", value: aws_test_auth(key_id) },
+        ],
+        body: Vec.new(),
+    }
+}
+
+priv fn aws_req_matches(entry: AuthEntry, req: Req) -> bool {
+    auth_entry_matches(
+        entry,
+        req.host,
+        req.method,
+        req.path,
+        req.tls,
+        incoming_sigv4_access_key(req.headers),
+    )
+}
+
+test "aws_sigv4 attach matches host/tls and re-signs matching requests" {
+    let entry: AuthEntry = aws_entry("*.amazonaws.com", Vec.new(), true, Vec.new())?
     let now: std.time.Timestamp = std.time.Timestamp { ns: 0i64 }
     let creds: Option<AwsCredentials> = Option.Some(aws_test_creds("ASIAREAL", "real-secret", "real-session"))
     let req: Req = aws_test_req("execute-api.ap-southeast-1.amazonaws.com", "/prod/x", true)
+    assert aws_req_matches(entry, req)
     let trace: AuditTrace = AuditTrace.empty()
-    let (out_req, outcome): (Req, Outcome) = apply_aws_auth(cfg, creds, now, 1024u64, move req, mut trace)
+    let (out_req, outcome): (Req, Outcome) = apply_aws_sigv4(creds, now, 1024u64, move req, mut trace)
     assert outcome is Outcome.Continue
     assert trace.records.len() == 1u64
     assert trace.records[0].name == "aws_auth"
@@ -74,24 +108,48 @@ test "aws_auth re-signs matching requests and leaves others untouched" {
     assert out_req.query == "b=2&a=1"
 
     let nonmatch: Req = aws_test_req("example.com", "/x", true)
-    let trace2: AuditTrace = AuditTrace.empty()
-    let (_, outcome2): (Req, Outcome) = apply_aws_auth(cfg, Option.None, now, 1024u64, move nonmatch, mut trace2)
-    assert outcome2 is Outcome.Continue
-    assert trace2.records.len() == 0u64
-
+    assert !aws_req_matches(entry, nonmatch)
     let plain: Req = aws_test_req("execute-api.ap-southeast-1.amazonaws.com", "/prod/x", false)
-    let trace3: AuditTrace = AuditTrace.empty()
-    let (_, outcome3): (Req, Outcome) = apply_aws_auth(cfg, Option.None, now, 1024u64, move plain, mut trace3)
-    assert outcome3 is Outcome.Continue
-    assert trace3.records.len() == 0u64
+    assert !aws_req_matches(entry, plain)
 }
 
-test "aws_auth rejects missing creds and invalid or oversized payloads" {
-    let cfg: Vec<AwsAuthConfig> = [aws_test_cfg("*.amazonaws.com", Vec.new(), false)]
+test "aws_sigv4 matches by key id and unsigned requests only hit catch-all entries" {
+    let entry_a: AuthEntry = aws_entry("*.amazonaws.com", Vec.new(), true, ["proxy-a"])?
+    let entry_b: AuthEntry = aws_entry("*.amazonaws.com", Vec.new(), true, ["proxy-b"])?
+    let entry_any: AuthEntry = aws_entry("*.amazonaws.com", Vec.new(), true, Vec.new())?
+    let req_a: Req = aws_signed_req("sts.ap-southeast-1.amazonaws.com", "/", true, "proxy-a")
+    assert aws_req_matches(entry_a, req_a)
+    assert !aws_req_matches(entry_b, req_a)
+    assert aws_req_matches(entry_any, req_a)
+    let req_b: Req = aws_signed_req("sts.ap-southeast-1.amazonaws.com", "/", true, "proxy-b")
+    assert !aws_req_matches(entry_a, req_b)
+    assert aws_req_matches(entry_b, req_b)
+    let req_other: Req = aws_signed_req("sts.ap-southeast-1.amazonaws.com", "/", true, "proxy-other")
+    assert !aws_req_matches(entry_a, req_other)
+    assert !aws_req_matches(entry_b, req_other)
+    assert aws_req_matches(entry_any, req_other)
+    let unsigned: Req = Req {
+        host: "sts.ap-southeast-1.amazonaws.com",
+        method: "GET",
+        path: "/",
+        port: 443u16,
+        query: "",
+        tls: true,
+        headers: [Header { name: "Host", value: "sts.ap-southeast-1.amazonaws.com" }],
+        body: Vec.new(),
+    }
+    assert !aws_req_matches(entry_a, unsigned)
+    assert !aws_req_matches(entry_b, unsigned)
+    assert aws_req_matches(entry_any, unsigned)
+}
+
+test "aws_sigv4 rejects missing creds and invalid or oversized payloads" {
+    let entry: AuthEntry = aws_entry("*.amazonaws.com", Vec.new(), false, Vec.new())?
     let now: std.time.Timestamp = std.time.Timestamp { ns: 0i64 }
     let req: Req = aws_test_req("s3.ap-southeast-1.amazonaws.com", "/bucket/key", true)
+    assert aws_req_matches(entry, req)
     let trace: AuditTrace = AuditTrace.empty()
-    let (_, outcome): (Req, Outcome) = apply_aws_auth(cfg, Option.None, now, 1024u64, move req, mut trace)
+    let (_, outcome): (Req, Outcome) = apply_aws_sigv4(Option.None, now, 1024u64, move req, mut trace)
     assert outcome is Outcome.Reject { status: 500u16, reason: "aws_creds_unavailable" }
     assert trace.records[0].action == "reject"
     assert trace.records[0].annotations[0].value == "aws_creds_unavailable"
@@ -108,7 +166,7 @@ test "aws_auth rejects missing creds and invalid or oversized payloads" {
     }
     let creds: Option<AwsCredentials> = Option.Some(aws_test_creds("ASIA", "sec", "tok"))
     let trace2: AuditTrace = AuditTrace.empty()
-    let (_, outcome2): (Req, Outcome) = apply_aws_auth(cfg, creds, now, 1024u64, move unsigned, mut trace2)
+    let (_, outcome2): (Req, Outcome) = apply_aws_sigv4(creds, now, 1024u64, move unsigned, mut trace2)
     assert outcome2 is Outcome.Reject { status: 400u16, reason: "aws_auth_invalid" }
     assert trace2.records[0].name == "aws_auth"
     assert trace2.records[0].annotations[0].value == "aws_auth_invalid"
@@ -124,7 +182,7 @@ test "aws_auth rejects missing creds and invalid or oversized payloads" {
         body: std.bytes.of_str("0123456789"),
     }
     let trace3: AuditTrace = AuditTrace.empty()
-    let (_, outcome3): (Req, Outcome) = apply_aws_auth(cfg, creds, now, 5u64, move big, mut trace3)
+    let (_, outcome3): (Req, Outcome) = apply_aws_sigv4(creds, now, 5u64, move big, mut trace3)
     assert outcome3 is Outcome.Reject { status: 413u16, reason: "body_too_large" }
 
     let streaming_headers: Vec<Header> = [
@@ -147,13 +205,13 @@ test "aws_auth rejects missing creds and invalid or oversized payloads" {
         body: Vec.new(),
     }
     let trace4: AuditTrace = AuditTrace.empty()
-    let (_, outcome4): (Req, Outcome) = apply_aws_auth(cfg, creds, now, 1024u64, move stream_req, mut trace4)
+    let (_, outcome4): (Req, Outcome) = apply_aws_sigv4(creds, now, 1024u64, move stream_req, mut trace4)
     assert outcome4 is Outcome.Reject { status: 400u16, reason: "aws_payload_unsupported" }
 }
 
-test "aws_auth audit lines never contain aws secrets" (seed: u64) {
+test "aws_sigv4 audit lines never contain aws secrets" (seed: u64) {
     let rng: std.rand.Rng = std.rand.seeded(seed)
-    let cfg: Vec<AwsAuthConfig> = [aws_test_cfg("*.amazonaws.com", Vec.new(), true)]
+    let entry: AuthEntry = aws_entry("*.amazonaws.com", Vec.new(), true, Vec.new())?
     let now: std.time.Timestamp = std.time.Timestamp { ns: 0i64 }
     for _ in 0..12 {
         let key: str = "ASIA${rng.below(1_000_000_000u64)}"
@@ -161,8 +219,9 @@ test "aws_auth audit lines never contain aws secrets" (seed: u64) {
         let session: str = "session-${rng.below(1_000_000_000u64)}-${seed}"
         let creds: Option<AwsCredentials> = Option.Some(aws_test_creds(key, secret, session))
         let req: Req = aws_test_req("s3.ap-southeast-1.amazonaws.com", "/bucket/key", true)
+        assert aws_req_matches(entry, req)
         let trace: AuditTrace = AuditTrace.empty()
-        let (_, outcome): (Req, Outcome) = apply_aws_auth(cfg, creds, now, 1024u64, move req, mut trace)
+        let (_, outcome): (Req, Outcome) = apply_aws_sigv4(creds, now, 1024u64, move req, mut trace)
         assert outcome is Outcome.Continue
         let line: str = format_entry("s3.ap-southeast-1.amazonaws.com", "GET", "/bucket/key", trace, 200u16, 1u64, "")
         assert !std.text.contains(line, secret)

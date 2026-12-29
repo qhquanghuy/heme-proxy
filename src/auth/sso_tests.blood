@@ -2,22 +2,16 @@ namespace heme_proxy;
 
 priv const S_BASE_NS: i64 = 1_700_000_000_000_000_000i64
 
-priv fn s_cfg(dir: str, oidc: str, portal: str) -> AwsAuthConfig {
-    AwsAuthConfig {
-        sso_cache_dir: dir.clone(),
-        sso_start_url: "https://example.awsapps.com/start",
-        sso_region: "ap-southeast-1",
+priv fn s_cfg(dir: str, oidc: str, portal: str) -> AwsSsoConfig {
+    AwsSsoConfig {
+        cache_dir: dir.clone(),
+        start_url: "https://example.awsapps.com/start",
+        reg: "ap-southeast-1",
         account_id: "123456789012",
         role_name: "DeveloperAccess",
-        rules: [Rule {
-            host: "*.amazonaws.com",
-            methods: Vec.new(),
-            paths: Vec.new(),
-            require_tls: true,
-        }],
         session_name: "heme-proxy",
-        sso_oidc_url: oidc.clone(),
-        sso_portal_url: portal.clone(),
+        oidc_url: oidc.clone(),
+        portal_url: portal.clone(),
     }
 }
 
@@ -45,10 +39,10 @@ test "sso cache paths and URLs follow the plan" {
     assert sso_sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
     assert sso_token_cache_path("/cache", "https://example.awsapps.com/start") == "/cache/e8be5486177c5b5392bd9aa76563515b29358e6e.json"
     assert sso_registration_path("/cache", "heme-proxy") == "/cache/46f120d404f2b8b222d3a56ddb23671bdf841501.json"
-    let a: AwsAuthConfig = s_cfg("", "", "")
+    let a: AwsSsoConfig = s_cfg("", "", "")
     assert aws_oidc_url(a) == "https://oidc.ap-southeast-1.amazonaws.com/token"
     assert aws_portal_url(a) == "https://portal.sso.ap-southeast-1.amazonaws.com/federation/credentials?account_id=123456789012&role_name=DeveloperAccess"
-    let b: AwsAuthConfig = s_cfg("", "https://localhost:9443/token", "https://localhost:9443/portal")
+    let b: AwsSsoConfig = s_cfg("", "https://localhost:9443/token", "https://localhost:9443/portal")
     assert aws_oidc_url(b) == "https://localhost:9443/token"
     assert aws_portal_url(b) == "https://localhost:9443/portal?account_id=123456789012&role_name=DeveloperAccess"
     assert portal_url_with_query("https://x/creds", "123", "Dev Role") == "https://x/creds?account_id=123&role_name=Dev%20Role"
@@ -64,7 +58,7 @@ test "sso token file and portal fetch yield cached creds" {
             200u16,
             s_portal_body("ASIAFILE", "secret-file", "session-file", 1_700_003_600u64 * 1000u64),
         )
-        let a: AwsAuthConfig = s_cfg("", "", "")
+        let a: AwsSsoConfig = s_cfg("", "", "")
         let cache: AwsCredsCache = AwsCredsCache.new()
         let got: Option<AwsCredentials> = resolve_aws_credentials(mut cache, a)
         let Option.Some(creds) = got else { assert false; return }
@@ -91,7 +85,7 @@ test "sso token file falls back to sha1(session_name) filename" {
             200u16,
             s_portal_body("ASIASESSION", "secret-session", "session-session", 1_700_003_600u64 * 1000u64),
         )
-        let a: AwsAuthConfig = s_cfg("", "", "")
+        let a: AwsSsoConfig = s_cfg("", "", "")
         let cache: AwsCredsCache = AwsCredsCache.new()
         let got: Option<AwsCredentials> = resolve_aws_credentials(mut cache, a)
         assert got is Option.Some { .. }
@@ -116,7 +110,7 @@ test "expired sso token refreshes via oidc before portal and caches in memory" {
             200u16,
             s_portal_body("ASIANEW", "secret-new", "session-new", 1_700_003_600u64 * 1000u64),
         )
-        let a: AwsAuthConfig = s_cfg("", "", "")
+        let a: AwsSsoConfig = s_cfg("", "", "")
         let cache: AwsCredsCache = AwsCredsCache.new()
         let got: Option<AwsCredentials> = resolve_aws_credentials(mut cache, a)
         assert got is Option.Some { .. }
@@ -152,7 +146,7 @@ test "fresh token file refresh token supersedes stale in-memory refresh token" {
             200u16,
             s_portal_body("ASIA1", "secret-1", "session-1", 1_700_003_600u64 * 1000u64),
         )
-        let a: AwsAuthConfig = s_cfg("", "", "")
+        let a: AwsSsoConfig = s_cfg("", "", "")
         let cache: AwsCredsCache = AwsCredsCache.new()
         assert resolve_aws_credentials(mut cache, a) is Option.Some { .. }
         let seen_first: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
@@ -196,7 +190,7 @@ test "sso creds refresh near expiry, keep last good, then reject" {
             200u16,
             s_portal_body("ASIA1", "secret-1", "session-1", 1_700_003_600u64 * 1000u64),
         )
-        let a: AwsAuthConfig = s_cfg("", "", "")
+        let a: AwsSsoConfig = s_cfg("", "", "")
         let cache: AwsCredsCache = AwsCredsCache.new()
         assert resolve_aws_credentials(mut cache, a) is Option.Some { .. }
         // Still well before the 5-minute window: no network.
@@ -221,7 +215,7 @@ test "expired token triggers refresh before use over random offsets" (seed: u64)
     provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.nanos(S_BASE_NS.to_u64()))
         let rng: std.rand.Rng = std.rand.seeded(seed)
-        let a: AwsAuthConfig = s_cfg("", "", "")
+        let a: AwsSsoConfig = s_cfg("", "", "")
         let base_ms: u64 = 1_700_000_000u64 * 1000u64
         for _ in 0..12 {
             http.ClientStubCtrl.clear_routes()
@@ -258,7 +252,7 @@ test "expired token triggers refresh before use over random offsets" (seed: u64)
 test "sso failures reject when there is no last good credential" {
     provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.nanos(S_BASE_NS.to_u64()))
-        let a: AwsAuthConfig = s_cfg("", "", "")
+        let a: AwsSsoConfig = s_cfg("", "", "")
         let cache: AwsCredsCache = AwsCredsCache.new()
         assert resolve_aws_credentials(mut cache, a) is Option.None
         assert http.ClientStubCtrl.request_count() == 0u64
@@ -290,14 +284,11 @@ test "sso cache snapshot is mutex-protected and wipes cleanly" {
             200u16,
             s_portal_body("ASIACACHED", "secret-cached", "session-cached", 1_700_003_600u64 * 1000u64),
         )
-        let cfg: Vec<AwsAuthConfig> = [s_cfg("", "", "")]
+        let cfg: AwsSsoConfig = s_cfg("", "", "")
         let cache: std.sync.Mutex<AwsCredsCache> = std.sync.Mutex.new<AwsCredsCache>(AwsCredsCache.new())
-        assert prepare_aws_credentials_cached(cache, cfg, "example.com", "GET", "/x", true) is Option.None
-        assert http.ClientStubCtrl.request_count() == 0u64
-        assert prepare_aws_credentials_cached(cache, cfg, "s3.ap-southeast-1.amazonaws.com", "GET", "/x", true) is Option.Some { .. }
-        assert prepare_aws_credentials_cached(cache, cfg, "s3.ap-southeast-1.amazonaws.com", "GET", "/x", true) is Option.Some { .. }
+        assert prepare_aws_credentials_cached(cache, cfg) is Option.Some { .. }
+        assert prepare_aws_credentials_cached(cache, cfg) is Option.Some { .. }
         assert http.ClientStubCtrl.request_count() == 1u64
-        assert prepare_aws_credentials_cached(cache, cfg, "s3.ap-southeast-1.amazonaws.com", "GET", "/x", false) is Option.None
         let inner: AwsCredsCache = std.sync.Mutex.into_inner<AwsCredsCache>(move cache)
         assert inner.tokens[0].access_token == "tok-1"
         assert inner.creds[0].secret_access_key == "secret-cached"

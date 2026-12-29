@@ -1,0 +1,279 @@
+namespace heme_proxy;
+
+priv fn str_list(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for x in xs { out.push(x.clone()) }
+    out
+}
+
+priv fn compiled(
+    host: str,
+    methods: Vec<str>,
+    paths: Vec<str>,
+    regexes: Vec<str>,
+    require_tls: bool,
+    key_ids: Vec<str>,
+) -> Match fails { ConfigError } {
+    compile_match(host, methods, paths, regexes, require_tls, key_ids)?
+}
+
+test "wildcard matches apex and subdomains but not sibling suffix" {
+    assert match_host("*.example.com", "example.com")
+    assert match_host("*.example.com", "api.example.com")
+    assert match_host("*.example.com", "a.b.example.com")
+    assert !match_host("*.example.com", "badexample.com")
+    assert !match_host("*.example.com", "example.com.evil.test")
+}
+
+test "host matching is ASCII case-insensitive and handles star" {
+    assert match_host("*.Example.COM", "API.example.com")
+    assert match_host("OPENROUTER.AI", "openrouter.ai")
+    assert match_host("*", "anything.test")
+    assert !match_host("openrouter.ai", "openrouter.ai.evil.test")
+}
+
+test "host pattern and literal validation" {
+    assert valid_host_pattern("*")
+    assert valid_host_pattern("*.example.com")
+    assert valid_host_pattern("api.example.com")
+    assert !valid_host_pattern("")
+    assert !valid_host_pattern("*.")
+    assert !valid_host_pattern("api.*.com")
+    assert !valid_host_pattern("*.example.com/path")
+    assert !valid_host_literal("a b")
+    assert !valid_host_literal("host:443")
+    assert !valid_host_literal("*.example.com")
+}
+
+test "compiled host patterns lowercase once and keep pattern labels" {
+    let wild: HostPat = compile_host("*.Example.COM")
+    assert wild.label() == "*.example.com"
+    assert wild.matches("api.example.com")
+    assert wild.matches("EXAMPLE.com")
+    assert !wild.matches("evil.test")
+    let lit: HostPat = compile_host("API.Example.com")
+    assert lit.label() == "api.example.com"
+    assert lit.matches("api.example.com")
+    assert !lit.matches("api.example.com.evil.test")
+    let any: HostPat = compile_host("*")
+    assert any.label() == "*"
+    assert any.matches("anything.test")
+}
+
+test "host containment for validation" {
+    assert host_covers("*", "*.googleapis.com")
+    assert host_covers("*.example.com", "example.com")
+    assert host_covers("*.example.com", "api.example.com")
+    assert host_covers("*.example.com", "*.sub.example.com")
+    assert host_covers("*.example.com", "*.example.com")
+    assert !host_covers("*.example.com", "*.example.com.evil.test")
+    assert !host_covers("api.example.com", "*.example.com")
+    assert !host_covers("*.example.com", "openrouter.ai")
+    assert !host_covers("example.com", "example.com.evil.test")
+}
+
+test "path globs" {
+    assert glob_match("/api/v1/*", "/api/v1/models")
+    assert glob_match("/api/v1/*", "/api/v1/")
+    assert glob_match("/api/*/x", "/api/v1/x")
+    assert glob_match("*", "/anything")
+    assert glob_match("/a*b*c", "/aXXbYYc")
+    assert !glob_match("/api/v1/*", "/api/v2/models")
+    assert !glob_match("/a", "/ab")
+    let any: Vec<str> = []
+    assert match_path(any, "/anything")
+    assert match_path(str_list(["/api/v1/*", "/health"]), "/health")
+    assert !match_path(str_list(["/api/v1/*", "/health"]), "/api/v2/x")
+}
+
+test "compiled glob literal fast path and pattern equivalence" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let patterns: [str] = ["/api/v1/*", "/health", "/a*b*c", "*", "/v[0-9]"]
+    let paths: [str] = ["/api/v1/models", "/api/v1/", "/health", "/health/x", "/aXXbYYc", "/v1", "/other"]
+    for _ in 0..16 {
+        let p: str = patterns[rng.below(5u64)].clone()
+        let t: str = paths[rng.below(7u64)].clone()
+        let g: PathGlob = compile_path_glob(p)
+        let got: bool = if g.has_star { glob_match(g.text, t) } else { g.text == t }
+        assert got == glob_match(p, t)
+    }
+}
+
+test "path_regex compiles once and evaluates after glob" {
+    let m: Match = compiled(
+        "api.example.com",
+        Vec.new(),
+        str_list(["/api/*"]),
+        str_list(["^/api/v[0-9]+/"]),
+        true,
+        Vec.new(),
+    )?
+    assert match_request(m, "api.example.com", "GET", "/api/v12/items", true, Option.None)
+    assert !match_request(m, "api.example.com", "GET", "/api/vx/items", true, Option.None)
+    assert !match_request(m, "api.example.com", "GET", "/other/v1/items", true, Option.None)
+    let any_of: Match = compiled(
+        "api.example.com",
+        Vec.new(),
+        Vec.new(),
+        str_list(["^/a/", "^/b/"]),
+        false,
+        Vec.new(),
+    )?
+    assert match_request(any_of, "api.example.com", "GET", "/a/x", true, Option.None)
+    assert match_request(any_of, "api.example.com", "GET", "/b/x", true, Option.None)
+    assert !match_request(any_of, "api.example.com", "GET", "/c/x", true, Option.None)
+    let bad: bool = try {
+        let _ = compiled("api.example.com", Vec.new(), Vec.new(), str_list(["["]), true, Vec.new())?
+        false
+    } catch {
+        ConfigError { .. } => true,
+    }
+    assert bad
+}
+
+test "methods, key ids and tls gate matching" {
+    let any: Vec<str> = []
+    assert match_method(any, "GET")
+    assert match_method(str_list(["POST"]), "POST")
+    assert !match_method(str_list(["POST"]), "GET")
+    let m: Match = compiled(
+        "*.example.com",
+        str_list(["POST"]),
+        str_list(["/api/*"]),
+        Vec.new(),
+        true,
+        str_list(["proxy-a", "proxy-b"]),
+    )?
+    assert match_request(m, "api.example.com", "POST", "/api/x", true, Option.Some("proxy-a"))
+    assert match_request(m, "api.example.com", "POST", "/api/x", true, Option.Some("proxy-b"))
+    assert !match_request(m, "api.example.com", "POST", "/api/x", true, Option.Some("proxy-c"))
+    assert !match_request(m, "api.example.com", "POST", "/api/x", true, Option.None)
+    assert !match_request(m, "api.example.com", "POST", "/api/x", false, Option.Some("proxy-a"))
+    assert !match_request(m, "api.example.com", "GET", "/api/x", true, Option.Some("proxy-a"))
+    assert !match_request(m, "api.example.com", "POST", "/other/x", true, Option.Some("proxy-a"))
+    let catch_all: Match = compiled("*.example.com", Vec.new(), Vec.new(), Vec.new(), false, Vec.new())?
+    assert match_request(catch_all, "api.example.com", "GET", "/", false, Option.None)
+    assert match_request(catch_all, "api.example.com", "GET", "/", true, Option.Some("proxy-z"))
+}
+
+test "incoming access key id comes from SigV4 Authorization only" {
+    let signed: Vec<Header> = [
+        Header { name: "Host", value: "sts.amazonaws.com" },
+        Header {
+            name: "authorization",
+            value: "AWS4-HMAC-SHA256 Credential=proxy-a/20260101/ap-northeast-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000",
+        },
+    ]
+    assert incoming_sigv4_access_key(signed) == Option.Some { value: "proxy-a" }
+    let bearer: Vec<Header> = [Header { name: "Authorization", value: "Bearer nope" }]
+    assert incoming_sigv4_access_key(bearer) is Option.None
+    let none: Vec<Header> = []
+    assert incoming_sigv4_access_key(none) is Option.None
+}
+
+test "match layers agree with explicit conjunction over random requests" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let labels: [str] = ["api", "www", "cdn"]
+    let domains: [str] = ["example.com", "evil.test"]
+    let methods: [str] = ["GET", "POST", "DELETE"]
+    let paths: [str] = ["/api/v1/x", "/api/v2/x", "/api/v3/x", "/health", "/other"]
+    let keys: [Option<str>] = [Option.None, Option.Some { value: "proxy-a" }, Option.Some { value: "proxy-b" }]
+    let m_false: Match = compiled(
+        "*.example.com",
+        str_list(["GET", "POST"]),
+        str_list(["/api/*", "/health"]),
+        str_list(["^/api/v[12]/"]),
+        false,
+        str_list(["proxy-a"]),
+    )?
+    let m_true: Match = compiled(
+        "*.example.com",
+        str_list(["GET", "POST"]),
+        str_list(["/api/*", "/health"]),
+        str_list(["^/api/v[12]/"]),
+        true,
+        str_list(["proxy-a"]),
+    )?
+    for _ in 0..40 {
+        let host: str = "${labels[rng.below(3u64)]}.${domains[rng.below(2u64)]}"
+        let method: str = methods[rng.below(3u64)].clone()
+        let path: str = paths[rng.below(5u64)].clone()
+        let key: Option<str> = keys[rng.below(3u64)].clone()
+        let tls: bool = rng.below(2u64) == 0u64
+        let host_ok: bool = std.text.ends_with(host, ".example.com")
+        let method_ok: bool = method == "GET" || method == "POST"
+        let key_ok: bool = match key {
+            Option.Some { value: k } => k == "proxy-a",
+            Option.None => false,
+        }
+        let glob_ok: bool = std.text.starts_with(path, "/api/") || path == "/health"
+        let regex_ok: bool = std.text.starts_with(path, "/api/v1/") || std.text.starts_with(path, "/api/v2/")
+        let want_false: bool = host_ok && method_ok && key_ok && glob_ok && regex_ok
+        assert match_request(m_false, host, method, path, tls, key) == want_false
+        assert match_request(m_true, host, method, path, tls, key) == (want_false && tls)
+    }
+}
+
+test "overlap check is conservative for signing-last validation" {
+    let base: Match = compiled("*.amazonaws.com", Vec.new(), Vec.new(), Vec.new(), true, Vec.new())?
+    let same: Match = compiled("s3.amazonaws.com", str_list(["GET"]), str_list(["/b/*"]), Vec.new(), false, Vec.new())?
+    assert matches_overlap(base, same)
+    let other_host: Match = compiled("example.com", Vec.new(), Vec.new(), Vec.new(), false, Vec.new())?
+    assert !matches_overlap(base, other_host)
+    let other_method: Match = compiled("*.amazonaws.com", str_list(["PUT"]), Vec.new(), Vec.new(), false, Vec.new())?
+    let get_only: Match = compiled("*.amazonaws.com", str_list(["GET"]), Vec.new(), Vec.new(), false, Vec.new())?
+    assert !matches_overlap(other_method, get_only)
+    let path_a: Match = compiled("api.example.com", Vec.new(), str_list(["/a/*"]), Vec.new(), false, Vec.new())?
+    let path_b: Match = compiled("api.example.com", Vec.new(), str_list(["/b/*"]), Vec.new(), false, Vec.new())?
+    assert !matches_overlap(path_a, path_b)
+    let key_a: Match = compiled("*.amazonaws.com", Vec.new(), Vec.new(), Vec.new(), true, str_list(["proxy-a"]))?
+    let key_b: Match = compiled("*.amazonaws.com", Vec.new(), Vec.new(), Vec.new(), true, str_list(["proxy-b"]))?
+    assert !matches_overlap(key_a, key_b)
+    assert matches_overlap(base, key_a)
+    let regex_a: Match = compiled("api.example.com", Vec.new(), Vec.new(), str_list(["^/a/"]), false, Vec.new())?
+    let regex_b: Match = compiled("api.example.com", Vec.new(), str_list(["/a/x"]), Vec.new(), false, Vec.new())?
+    assert matches_overlap(regex_a, regex_b)
+    let regex_c: Match = compiled("api.example.com", Vec.new(), Vec.new(), str_list(["^/a/"]), false, Vec.new())?
+    let lit_b: Match = compiled("api.example.com", Vec.new(), str_list(["/b/x"]), Vec.new(), false, Vec.new())?
+    assert !matches_overlap(regex_c, lit_b)
+}
+
+test "unsafe paths reject dot segments and variants" {
+    assert !unsafe_path("/api/v1/models")
+    assert unsafe_path("/api/../secret")
+    assert unsafe_path("/./x")
+    assert unsafe_path("/a/.")
+    assert unsafe_path("/a/..")
+    assert unsafe_path("/a/..;/x")
+    assert unsafe_path("/a/..\\x")
+    assert unsafe_path("/..")
+    assert !unsafe_path("/api/v1.2/models")
+    assert !unsafe_path("/api/..hidden")
+}
+
+test "host and glob laws over random hosts and paths" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let labels: [str] = ["a", "api", "www", "openrouter", "oauth2", "cdn"]
+    let domains: [str] = ["example.com", "googleapis.com", "openrouter.ai", "test.local"]
+    for _ in 0..16 {
+        let l: str = labels[rng.below(6u64)].clone()
+        let d: str = domains[rng.below(4u64)].clone()
+        let host: str = "$l.$d"
+        let sub: str = "x.$host"
+        assert match_host("*", host)
+        assert match_host(host, host)
+        assert match_host(std.text.upper(host), std.text.lower(host))
+        assert match_host("*.$d", host)
+        assert match_host("*.$d", d)
+        assert match_host("*.$d", sub)
+        assert !match_host("*.$d", "evil.test")
+        assert host_covers("*.$d", host)
+        assert host_covers("*.$d", "*.$host")
+        let p: str = "/v1/$l/$d"
+        assert glob_match("/v1/*", p)
+        assert glob_match("/v1/$l/*", p)
+        assert glob_match(p, p)
+        assert !glob_match("/v2/*", p)
+        assert !unsafe_path(p)
+    }
+}

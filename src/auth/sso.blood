@@ -137,46 +137,29 @@ pub fn portal_url_with_query(base: str, account_id: str, role_name: str) -> str 
     "${base}?account_id=${acct}&role_name=${role}"
 }
 
-pub fn aws_oidc_url(a: AwsAuthConfig) -> str {
-    if a.sso_oidc_url.len() > 0u64 { a.sso_oidc_url.clone() } else { default_sso_oidc_url(a.sso_region) }
+pub fn aws_oidc_url(a: AwsSsoConfig) -> str {
+    if a.oidc_url.len() > 0u64 { a.oidc_url.clone() } else { default_sso_oidc_url(a.reg) }
 }
 
-pub fn aws_portal_url(a: AwsAuthConfig) -> str {
-    let base: str = if a.sso_portal_url.len() > 0u64 {
-        a.sso_portal_url.clone()
+pub fn aws_portal_url(a: AwsSsoConfig) -> str {
+    let base: str = if a.portal_url.len() > 0u64 {
+        a.portal_url.clone()
     } else {
-        "https://portal.sso.${a.sso_region}.amazonaws.com/federation/credentials"
+        "https://portal.sso.${a.reg}.amazonaws.com/federation/credentials"
     }
     portal_url_with_query(base, a.account_id, a.role_name)
 }
 
-pub fn aws_token_key(a: AwsAuthConfig) -> str {
-    "${a.sso_cache_dir}|${a.sso_start_url}"
+pub fn aws_token_key(a: AwsSsoConfig) -> str {
+    "${a.cache_dir}|${a.start_url}"
 }
 
-pub fn aws_creds_key(a: AwsAuthConfig) -> str {
-    "${a.sso_cache_dir}|${a.sso_start_url}|${a.sso_region}|${a.account_id}|${a.role_name}"
-}
-
-pub fn aws_match_index(
-    cfg: Vec<AwsAuthConfig>,
-    host: str,
-    method: str,
-    path: str,
-    tls: bool,
-) -> Option<u64> {
-    for i in 0..cfg.len() {
-        for r in 0..cfg[i].rules.len() {
-            if match_rule(cfg[i].rules[r], host, method, path, tls) {
-                return Option.Some(i)
-            }
-        }
-    }
-    Option.None
+pub fn aws_creds_key(a: AwsSsoConfig) -> str {
+    "${a.cache_dir}|${a.start_url}|${a.reg}|${a.account_id}|${a.role_name}"
 }
 
 /// Cached role credentials that have not expired at `now_ms`.
-pub fn peek_cached_aws_creds(cache: AwsCredsCache, a: AwsAuthConfig, now_ms: u64) -> Option<AwsCredentials> {
+pub fn peek_cached_aws_creds(cache: AwsCredsCache, a: AwsSsoConfig, now_ms: u64) -> Option<AwsCredentials> {
     let key: str = aws_creds_key(a)
     for i in 0..cache.creds.len() {
         let item: AwsCredsItem = cache.creds[i]
@@ -214,7 +197,7 @@ pub fn store_cached_aws_token(mut cache: AwsCredsCache, key: str, token: SsoToke
     })
 }
 
-pub fn store_cached_aws_creds(mut cache: AwsCredsCache, a: AwsAuthConfig, creds: AwsCredentials) {
+pub fn store_cached_aws_creds(mut cache: AwsCredsCache, a: AwsSsoConfig, creds: AwsCredentials) {
     let key: str = aws_creds_key(a)
     for i in 0..cache.creds.len() {
         if cache.creds[i].config_key == key {
@@ -303,8 +286,8 @@ priv fn read_token_path(path: str) -> Option<SsoTokenFile> needs { std.sys.Fs } 
     }
 }
 
-priv fn read_token_file(a: AwsAuthConfig) -> Option<SsoTokenFile> needs { std.sys.Fs } {
-    let primary: str = sso_token_cache_path(a.sso_cache_dir, a.sso_start_url)
+priv fn read_token_file(a: AwsSsoConfig) -> Option<SsoTokenFile> needs { std.sys.Fs } {
+    let primary: str = sso_token_cache_path(a.cache_dir, a.start_url)
     let primary_opt: Option<SsoTokenFile> = read_token_path(primary)
     match primary_opt {
         Option.Some(file) => {
@@ -315,12 +298,12 @@ priv fn read_token_file(a: AwsAuthConfig) -> Option<SsoTokenFile> needs { std.sy
         Option.None => {}
     }
     // AWS CLI sso-session token cache files are keyed by sha1(session_name).
-    let fallback: str = sso_token_cache_path(a.sso_cache_dir, a.session_name)
+    let fallback: str = sso_token_cache_path(a.cache_dir, a.session_name)
     read_token_path(fallback)
 }
 
-priv fn read_registration_file(a: AwsAuthConfig) -> Option<SsoRegistrationFile> needs { std.sys.Fs } {
-    let path: str = sso_registration_path(a.sso_cache_dir, a.session_name)
+priv fn read_registration_file(a: AwsSsoConfig) -> Option<SsoRegistrationFile> needs { std.sys.Fs } {
+    let path: str = sso_registration_path(a.cache_dir, a.session_name)
     let Option.Some(text) = read_text_opt(path) else { return Option.None }
     try {
         Option.Some(std.json.decode<SsoRegistrationFile>(text)?)
@@ -346,7 +329,7 @@ priv fn find_cached_token(cache: AwsCredsCache, key: str) -> Option<AwsTokenItem
 }
 
 priv fn refresh_sso_token(
-    a: AwsAuthConfig,
+    a: AwsSsoConfig,
     refresh_token: str,
     now_ns: u64,
 ) -> Option<SsoTokenState> needs { http.Client, std.sys.Fs } {
@@ -400,7 +383,7 @@ priv fn refresh_sso_token(
 
 /// Resolves a valid SSO access token: in-memory cache first, then the cached token file, then
 /// an OIDC refresh-token exchange (kept in memory, never written back to the cache dir).
-priv fn resolve_sso_token(cache: AwsCredsCache, a: AwsAuthConfig, now_ns: u64) -> Option<SsoTokenState> needs { http.Client, std.sys.Fs } {
+priv fn resolve_sso_token(cache: AwsCredsCache, a: AwsSsoConfig, now_ns: u64) -> Option<SsoTokenState> needs { http.Client, std.sys.Fs } {
     let key: str = aws_token_key(a)
     let cached: Option<AwsTokenItem> = find_cached_token(cache, key)
     match cached {
@@ -458,7 +441,7 @@ priv fn resolve_sso_token(cache: AwsCredsCache, a: AwsAuthConfig, now_ns: u64) -
     Option.None
 }
 
-priv fn fetch_portal_credentials(a: AwsAuthConfig, token: SsoTokenState) -> Option<AwsCredentials> needs { http.Client } {
+priv fn fetch_portal_credentials(a: AwsSsoConfig, token: SsoTokenState) -> Option<AwsCredentials> needs { http.Client } {
     let request: http.ClientRequest = try {
         http.ClientRequest.new(http.Method.Get, aws_portal_url(a))
             .with_header("x-amz-sso_bearer_token", token.access_token)?
@@ -497,7 +480,7 @@ priv fn fetch_portal_credentials(a: AwsAuthConfig, token: SsoTokenState) -> Opti
 
 /// Network-free-of-locks core: uses the given cache snapshot, returns credential and token updates.
 /// Keeps the last good credentials through refresh failures until they actually expire.
-priv fn fetch_aws_outcome(cache: AwsCredsCache, a: AwsAuthConfig) -> AwsFetchOutcome needs { http.Client, std.sys.Fs, std.sys.Clock } {
+priv fn fetch_aws_outcome(cache: AwsCredsCache, a: AwsSsoConfig) -> AwsFetchOutcome needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let now_ns: u64 = aws_now_wall_ns()
     let now_ms: u64 = now_ns / 1_000_000u64
     let last_good: Option<AwsCredentials> = peek_cached_aws_creds(cache, a, now_ms)
@@ -532,7 +515,7 @@ priv fn fetch_aws_outcome(cache: AwsCredsCache, a: AwsAuthConfig) -> AwsFetchOut
 }
 
 /// Resolves AWS SSO role credentials using a local cache (tests and isolated callers).
-priv fn resolve_aws_credentials(mut cache: AwsCredsCache, a: AwsAuthConfig) -> Option<AwsCredentials> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+priv fn resolve_aws_credentials(mut cache: AwsCredsCache, a: AwsSsoConfig) -> Option<AwsCredentials> needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let outcome: AwsFetchOutcome = fetch_aws_outcome(cache, a)
     let token_key: str = aws_token_key(a)
     match outcome.token {
@@ -557,14 +540,8 @@ priv fn resolve_aws_credentials(mut cache: AwsCredsCache, a: AwsAuthConfig) -> O
 /// Shared-cache variant: holds the mutex only for snapshotting/storing, never across SSO HTTP calls.
 pub fn prepare_aws_credentials_cached(
     cache: std.sync.Mutex<AwsCredsCache>,
-    cfg: Vec<AwsAuthConfig>,
-    host: str,
-    method: str,
-    path: str,
-    tls: bool,
+    a: AwsSsoConfig,
 ) -> Option<AwsCredentials> needs { http.Client, std.sys.Fs, std.sys.Clock } {
-    let Option.Some(i) = aws_match_index(cfg, host, method, path, tls) else { return Option.None }
-    let a: AwsAuthConfig = cfg[i]
     let now_ms: u64 = aws_now_wall_ns() / 1_000_000u64
     let cached: Option<AwsCredentials> = std.sync.Mutex.with<AwsCredsCache, Option<AwsCredentials>>(cache, |mut c: AwsCredsCache| -> Option<AwsCredentials> {
         peek_cached_aws_creds(c, a, now_ms)

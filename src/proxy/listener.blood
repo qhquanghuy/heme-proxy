@@ -149,51 +149,56 @@ priv fn bump_metrics(
     })
 }
 
-priv fn release_caches(
-    move secrets_cache: std.sync.Mutex<SecretCache>,
-    move gcp_cache: std.sync.Mutex<GcpTokenCache>,
-    move aws_cache: std.sync.Mutex<AwsCredsCache>,
-) {
-    let secrets: SecretCache = std.sync.Mutex.into_inner<SecretCache>(move secrets_cache)
-    secrets.wipe()
-    let gcp: GcpTokenCache = std.sync.Mutex.into_inner<GcpTokenCache>(move gcp_cache)
-    gcp.wipe()
+priv fn release_caches(move aws_cache: std.sync.Mutex<AwsCredsCache>) {
     let aws: AwsCredsCache = std.sync.Mutex.into_inner<AwsCredsCache>(move aws_cache)
     aws.wipe()
 }
 
-priv fn prepare_credentials(
-    secrets_cache: std.sync.Mutex<SecretCache>,
-    gcp_cache: std.sync.Mutex<GcpTokenCache>,
+priv fn run_auth_chain(
     cfg: Config,
-    host: str,
-    method: str,
-    path: str,
-    tls: bool,
-) -> (Option<str>, Vec<SecretSwap>, Vec<str>)
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let gcp_token: Option<str> = prepare_gcp_token_cached(
-        gcp_cache,
-        cfg.gcp_auth,
-        host,
-        method,
-        path,
-        tls,
-    )
-    let (swaps, unavailable): (Vec<SecretSwap>, Vec<str>) = std.sync.Mutex.with<
-        SecretCache,
-        (Vec<SecretSwap>, Vec<str>),
-    >(secrets_cache, |mut c: SecretCache| -> (Vec<SecretSwap>, Vec<str>) {
-        resolve_active_swaps(mut c, cfg.secrets, host, method, path, tls)
-    })
-    (gcp_token, swaps, unavailable)
+    aws_cache: std.sync.Mutex<AwsCredsCache>,
+    move req: Req,
+    mut trace: AuditTrace,
+) -> (Req, Outcome) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let key_id: Option<str> = incoming_sigv4_access_key(req.headers.clone())
+    let current: Req = req
+    let outcome: Outcome = Outcome.Continue
+    for i in 0..cfg.auths.len() {
+        if outcome is Outcome.Reject { .. } { break }
+        let entry: AuthEntry = cfg.auths[i]
+        if !match_request(entry.matcher, current.host, current.method, current.path, current.tls, key_id.clone()) {
+            continue
+        }
+        match entry.attach {
+            .AwsSigV4 { creds } => {
+                let sso_cfg: AwsSsoConfig = aws_creds_sso_config(creds)
+                let resolved: Option<AwsCredentials> = prepare_aws_credentials_cached(aws_cache, sso_cfg)
+                let (next, res): (Req, Outcome) = apply_aws_sigv4(
+                    resolved,
+                    std.sys.Clock.wall(),
+                    cfg.proxy.max_request_body_bytes,
+                    move current,
+                    mut trace,
+                )
+                current = next
+                match res {
+                    Outcome.Continue => {}
+                    other => {
+                        outcome = other
+                        break
+                    }
+                }
+            }
+            .Put { .. } => {}
+            .Hmac { .. } => {}
+        }
+    }
+    (current, outcome)
 }
 
 priv fn handle_proxy_request(
     cfg: Config,
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
-    secrets_cache: std.sync.Mutex<SecretCache>,
-    gcp_cache: std.sync.Mutex<GcpTokenCache>,
     aws_cache: std.sync.Mutex<AwsCredsCache>,
     pending: std.sync.Mutex<Map<u64, PendingAudit>>,
     meta: http.RequestMeta,
@@ -212,48 +217,9 @@ priv fn handle_proxy_request(
         let response: http.Response = http.Response.text(400u16, "bad host\n")
         return http.Outcome.Reply(response)
     }
-    let (after_pre, pre_outcome): (Req, Outcome) = preflight_request(cfg.allowlist, move proxy_req, mut trace)
+    let (after_pre, pre_outcome): (Req, Outcome) = preflight_request(cfg.gate, move proxy_req, mut trace)
     let (out_req, outcome): (Req, Outcome) = match pre_outcome {
-        Outcome.Continue => {
-            let (gcp_token, swaps, unavailable): (Option<str>, Vec<SecretSwap>, Vec<str>) = prepare_credentials(
-                secrets_cache,
-                gcp_cache,
-                cfg,
-                after_pre.host,
-                after_pre.method,
-                after_pre.path,
-                after_pre.tls,
-            )
-            let (cred_req, cred_outcome): (Req, Outcome) = apply_credentials(
-                cfg.gcp_auth,
-                gcp_token,
-                swaps,
-                unavailable,
-                move after_pre,
-                mut trace,
-            )
-            match cred_outcome {
-                Outcome.Continue => {
-                    let aws_creds: Option<AwsCredentials> = prepare_aws_credentials_cached(
-                        aws_cache,
-                        cfg.aws_auth,
-                        cred_req.host,
-                        cred_req.method,
-                        cred_req.path,
-                        cred_req.tls,
-                    )
-                    apply_aws_auth(
-                        cfg.aws_auth,
-                        aws_creds,
-                        std.sys.Clock.wall(),
-                        cfg.proxy.max_request_body_bytes,
-                        move cred_req,
-                        mut trace,
-                    )
-                }
-                other => (cred_req, other),
-            }
-        }
+        Outcome.Continue => run_auth_chain(cfg, aws_cache, move after_pre, mut trace),
         other => (after_pre, other),
     }
     let rejected_by: str = ""
@@ -309,11 +275,9 @@ pub layer ProxyExchange(
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
     tls: bool,
 ): http.Exchange needs { http.Client, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let secrets_cache: std.sync.Mutex<SecretCache> = std.sync.Mutex.new<SecretCache>(SecretCache.new())
-    let gcp_cache: std.sync.Mutex<GcpTokenCache> = std.sync.Mutex.new<GcpTokenCache>(GcpTokenCache.new())
     let aws_cache: std.sync.Mutex<AwsCredsCache> = std.sync.Mutex.new<AwsCredsCache>(AwsCredsCache.new())
     let pending: std.sync.Mutex<Map<u64, PendingAudit>> = std.sync.Mutex.new<Map<u64, PendingAudit>>(Map.new<u64, PendingAudit>())
-    defer release_caches(move secrets_cache, move gcp_cache, move aws_cache)
+    defer release_caches(move aws_cache)
     defer release_pending(move pending)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -328,7 +292,7 @@ pub layer ProxyExchange(
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        handle_proxy_request(cfg, metrics, secrets_cache, gcp_cache, aws_cache, pending, meta, tls, mut req)
+        handle_proxy_request(cfg, metrics, aws_cache, pending, meta, tls, mut req)
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -404,11 +368,11 @@ pub fn run_http_server(
 }
 
 /// Mints a per-connection TLS identity for the ClientHello SNI host. Active for every host in
-/// warn mode, and for hosts matching the allowlist in enforce mode (including `*` and wildcard apex).
-priv fn https_sni_allowed(cfg: AllowlistConfig, host: str) -> bool {
+/// warn mode, and for hosts matching a gate rule in enforce mode (including `*` and wildcard apex).
+priv fn https_sni_allowed(cfg: GateConfig, host: str) -> bool {
     if cfg.warn { return true }
     for i in 0..cfg.rules.len() {
-        if match_host(cfg.rules[i].host, host) { return true }
+        if cfg.rules[i].matcher.host.matches(host) { return true }
     }
     false
 }
@@ -853,7 +817,7 @@ priv fn serve_https_connection(
         std.sys.Net.close_quiet(move conn)
         return
     }
-    if !https_sni_allowed(cfg.allowlist, host) {
+    if !https_sni_allowed(cfg.gate, host) {
         std.sys.Net.close_quiet(move conn)
         return
     }
