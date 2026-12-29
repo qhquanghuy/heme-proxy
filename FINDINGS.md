@@ -205,3 +205,15 @@
 - Audit transform names `allowlist` and `aws_auth` are kept for R1 log compatibility; gate
   rejects now use reason `gate`. The flake generator emits an oauth2 stub gate rule to keep
   the old GCP token-endpoint stub response byte-exact.
+
+## R2 Put attach
+
+- Put runtime implemented in `src/transforms/put.blood`: file cache with TTL + last-good
+  fallback (never-loaded -> 500 secret_unavailable), literal source, Whole/Literal x
+  header/all_headers/query/query_string, format `{value}` pre-parsed, on_missing
+  fail -> 403 secret_required / ignore. Query values are URL-encoded via
+  `std.url.encode_component`. Audit records the auth entry name and action/skip/reject,
+  never values. OAuth2/GCP sources fail closed at config load ("source type not
+  implemented until R4"); Hmac remains rejected until R5.
+- `PutCache.wipe` zeroizes values and clears cached state; flake asserts heme gcpAuth
+  remains blocked until R4 while swaps map to file [`auth.put`] entries.

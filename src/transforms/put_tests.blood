@@ -1,0 +1,506 @@
+namespace heme_proxy;
+
+priv fn s_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for x in xs { out.push(x.clone()) }
+    out
+}
+
+priv fn s_header(name: str, value: str) -> Header {
+    Header { name: name.clone(), value: value.clone() }
+}
+
+priv fn tpl_value() -> Tpl {
+    Tpl { parts: [TplPart.Var { name: "value" }] }
+}
+
+priv fn tpl_bearer() -> Tpl {
+    Tpl { parts: [TplPart.Lit { text: "Bearer " }, TplPart.Var { name: "value" }] }
+}
+
+priv fn put_for(target: Target, pattern: Pattern, replacement: Tpl, on_missing: OnMissing) -> Put {
+    Put {
+        target: target.clone(),
+        pattern: pattern.clone(),
+        replacement: replacement.clone(),
+        value: Value.Literal { text: "unused" },
+        on_missing: on_missing.clone(),
+    }
+}
+
+priv fn req_headers_query(headers: Vec<Header>, query: str) -> Req {
+    let req: Req = Req.simple("example.com", "GET", "/x", true)
+    req.headers = headers.clone()
+    req.query = query.clone()
+    req
+}
+
+test "format template substitutes value and keeps literals" {
+    assert format_put_value(tpl_value(), "real") == "real"
+    assert format_put_value(tpl_bearer(), "real") == "Bearer real"
+    let multi: Tpl = Tpl {
+        parts: [
+            TplPart.Lit { text: "a" },
+            TplPart.Var { name: "value" },
+            TplPart.Lit { text: "-" },
+            TplPart.Var { name: "value" },
+        ],
+    }
+    assert format_put_value(multi, "v") == "av-v"
+}
+
+test "old substring swap replaces every occurrence in scoped header" {
+    let put: Put = put_for(
+        Target.Header { name: "authorization" },
+        Pattern.Literal { dummy: "dummy-key" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let req: Req = req_headers_query(
+        [
+            s_header("Authorization", "Bearer dummy-key and dummy-key"),
+            s_header("X-Other", "dummy-key"),
+        ],
+        "",
+    )
+    let trace: AuditTrace = AuditTrace.empty()
+    let (out, outcome): (Req, Outcome) = apply_put("openrouter", put, "real-key", move req, mut trace)
+    assert outcome is Outcome.Continue
+    assert out.headers[0].name == "Authorization"
+    assert out.headers[0].value == "Bearer real-key and real-key"
+    assert out.headers[1].value == "dummy-key"
+    assert trace.records.len() == 1u64
+    assert trace.records[0].name == "openrouter"
+    assert trace.records[0].action == "continue"
+    assert trace.records[0].annotations[0].value == "put"
+}
+
+test "all_headers literal swaps independently and header scope ignores other headers" {
+    let req: Req = req_headers_query(
+        [s_header("Authorization", "Bearer dummy-a"), s_header("X-Api-Key", "prefix dummy-b suffix")],
+        "",
+    )
+    let trace: AuditTrace = AuditTrace.empty()
+    let put_a: Put = put_for(
+        Target.AllHeaders,
+        Pattern.Literal { dummy: "dummy-a" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let (mid, out_a): (Req, Outcome) = apply_put("a", put_a, "real-a", move req, mut trace)
+    assert out_a is Outcome.Continue
+    let put_b: Put = put_for(
+        Target.AllHeaders,
+        Pattern.Literal { dummy: "dummy-b" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let (out, out_b): (Req, Outcome) = apply_put("b", put_b, "real-b", move mid, mut trace)
+    assert out_b is Outcome.Continue
+    assert out.headers[0].value == "Bearer real-a"
+    assert out.headers[1].value == "prefix real-b suffix"
+
+    let outside: Req = req_headers_query([s_header("X-Other", "dummy")], "")
+    let trace2: AuditTrace = AuditTrace.empty()
+    let scoped: Put = put_for(
+        Target.Header { name: "Authorization" },
+        Pattern.Literal { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let (_, outcome): (Req, Outcome) = apply_put("scoped", scoped, "real", move outside, mut trace2)
+    match outcome {
+        Outcome.Reject { status, reason } => {
+            assert status == 403u16
+            assert reason == "secret_required"
+        }
+        _ => assert false,
+    }
+    assert trace2.records[0].action == "reject"
+    assert trace2.records[0].annotations[0].value == "secret_required"
+}
+
+test "whole named header adds replaces dedupes and ignores case" {
+    let put: Put = put_for(
+        Target.Header { name: "x-api-key" },
+        Pattern.Whole,
+        tpl_bearer(),
+        OnMissing.Fail,
+    )
+    let trace: AuditTrace = AuditTrace.empty()
+    let (added, outcome): (Req, Outcome) = apply_put(
+        "inject",
+        put.clone(),
+        "real",
+        move req_headers_query(Vec.new(), ""),
+        mut trace,
+    )
+    assert outcome is Outcome.Continue
+    assert added.headers.len() == 1u64
+    assert added.headers[0].name == "x-api-key"
+    assert added.headers[0].value == "Bearer real"
+
+    let existing: Req = req_headers_query(
+        [s_header("X-API-Key", "old"), s_header("X-API-Key", "dup"), s_header("X-Keep", "1")],
+        "",
+    )
+    let trace2: AuditTrace = AuditTrace.empty()
+    let (replaced, outcome2): (Req, Outcome) = apply_put("inject", put, "real", move existing, mut trace2)
+    assert outcome2 is Outcome.Continue
+    assert replaced.headers.len() == 2u64
+    assert replaced.headers[0].name == "X-API-Key"
+    assert replaced.headers[0].value == "Bearer real"
+    assert replaced.headers[1].name == "X-Keep"
+
+    let again: Req = req_headers_query(replaced.headers.clone(), "")
+    let put_again: Put = put_for(
+        Target.Header { name: "x-api-key" },
+        Pattern.Whole,
+        tpl_bearer(),
+        OnMissing.Fail,
+    )
+    let trace3: AuditTrace = AuditTrace.empty()
+    let (twice, outcome3): (Req, Outcome) = apply_put("inject", put_again, "real", move again, mut trace3)
+    assert outcome3 is Outcome.Continue
+    assert twice.headers.len() == 2u64
+    assert twice.headers[0].value == "Bearer real"
+}
+
+test "request value Whole on query replaces or appends with URL encoding" {
+    let put: Put = put_for(
+        Target.Query { param: "key" },
+        Pattern.Whole,
+        tpl_value(),
+        OnMissing.Ignore,
+    )
+    let trace: AuditTrace = AuditTrace.empty()
+    let (replaced, outcome): (Req, Outcome) = apply_put(
+        "q",
+        put.clone(),
+        "a b+c/d",
+        move req_headers_query(Vec.new(), "x=1&key=old&y=2"),
+        mut trace,
+    )
+    assert outcome is Outcome.Continue
+    assert replaced.query == "x=1&key=a%20b%2Bc%2Fd&y=2"
+
+    let trace2: AuditTrace = AuditTrace.empty()
+    let (appended, outcome2): (Req, Outcome) = apply_put(
+        "q",
+        put.clone(),
+        "a b+c/d",
+        move req_headers_query(Vec.new(), "x=1"),
+        mut trace2,
+    )
+    assert outcome2 is Outcome.Continue
+    assert appended.query == "x=1&key=a%20b%2Bc%2Fd"
+
+    let trace3: AuditTrace = AuditTrace.empty()
+    let (empty, outcome3): (Req, Outcome) = apply_put(
+        "q",
+        put.clone(),
+        "v",
+        move req_headers_query(Vec.new(), ""),
+        mut trace3,
+    )
+    assert outcome3 is Outcome.Continue
+    assert empty.query == "key=v"
+
+    let trace4: AuditTrace = AuditTrace.empty()
+    let (twice, outcome4): (Req, Outcome) = apply_put("q", put, "v", move appended, mut trace4)
+    assert outcome4 is Outcome.Continue
+    assert twice.query == "x=1&key=v"
+}
+
+test "Literal pattern on query and query_string encodes replacement and replaces every dummy" {
+    let qput: Put = put_for(
+        Target.Query { param: "key" },
+        Pattern.Literal { dummy: "tok" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let trace: AuditTrace = AuditTrace.empty()
+    let (out, outcome): (Req, Outcome) = apply_put(
+        "q",
+        qput,
+        "a b",
+        move req_headers_query(Vec.new(), "key=tok-x&other=tok"),
+        mut trace,
+    )
+    assert outcome is Outcome.Continue
+    assert out.query == "key=a%20b-x&other=tok"
+
+    let qs: Put = put_for(
+        Target.QueryString,
+        Pattern.Literal { dummy: "tok" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let trace2: AuditTrace = AuditTrace.empty()
+    let (out2, outcome2): (Req, Outcome) = apply_put(
+        "qs",
+        qs,
+        "a b",
+        move req_headers_query(Vec.new(), "a=tok&b=tok"),
+        mut trace2,
+    )
+    assert outcome2 is Outcome.Continue
+    assert out2.query == "a=a%20b&b=a%20b"
+}
+
+test "on_missing matrix for Literal patterns" {
+    let header_put: Put = put_for(
+        Target.Header { name: "authorization" },
+        Pattern.Literal { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let header_ignore: Put = put_for(
+        Target.Header { name: "authorization" },
+        Pattern.Literal { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Ignore,
+    )
+    let all_put: Put = put_for(
+        Target.AllHeaders,
+        Pattern.Literal { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let all_ignore: Put = put_for(
+        Target.AllHeaders,
+        Pattern.Literal { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Ignore,
+    )
+    let query_put: Put = put_for(
+        Target.Query { param: "key" },
+        Pattern.Literal { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let query_ignore: Put = put_for(
+        Target.Query { param: "key" },
+        Pattern.Literal { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Ignore,
+    )
+    let qs_put: Put = put_for(
+        Target.QueryString,
+        Pattern.Literal { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let qs_ignore: Put = put_for(
+        Target.QueryString,
+        Pattern.Literal { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Ignore,
+    )
+    let missing_req: Req = req_headers_query([s_header("Authorization", "Bearer none")], "key=none")
+    let t1: AuditTrace = AuditTrace.empty()
+    let (_, o1): (Req, Outcome) = apply_put("h", header_put, "real", move missing_req, mut t1)
+    assert o1 is Outcome.Reject { status: 403u16, reason: "secret_required" }
+    let t2: AuditTrace = AuditTrace.empty()
+    let (r2, o2): (Req, Outcome) = apply_put(
+        "h",
+        header_ignore,
+        "real",
+        move req_headers_query([s_header("Authorization", "Bearer none")], ""),
+        mut t2,
+    )
+    assert o2 is Outcome.Continue
+    assert r2.headers[0].value == "Bearer none"
+    assert t2.records[0].annotations[0].value == "skip"
+    let t3: AuditTrace = AuditTrace.empty()
+    let (_, o3): (Req, Outcome) = apply_put(
+        "a",
+        all_put,
+        "real",
+        move req_headers_query([s_header("Authorization", "Bearer none")], ""),
+        mut t3,
+    )
+    assert o3 is Outcome.Reject { status: 403u16, reason: "secret_required" }
+    let t4: AuditTrace = AuditTrace.empty()
+    let (_, o4): (Req, Outcome) = apply_put(
+        "a",
+        all_ignore,
+        "real",
+        move req_headers_query([s_header("Authorization", "Bearer none")], ""),
+        mut t4,
+    )
+    assert o4 is Outcome.Continue
+    let t5: AuditTrace = AuditTrace.empty()
+    let (_, o5): (Req, Outcome) = apply_put(
+        "q",
+        query_put,
+        "real",
+        move req_headers_query(Vec.new(), "key=none"),
+        mut t5,
+    )
+    assert o5 is Outcome.Reject { status: 403u16, reason: "secret_required" }
+    let t6: AuditTrace = AuditTrace.empty()
+    let (r6, o6): (Req, Outcome) = apply_put(
+        "q",
+        query_ignore,
+        "real",
+        move req_headers_query(Vec.new(), "key=none"),
+        mut t6,
+    )
+    assert o6 is Outcome.Continue
+    assert r6.query == "key=none"
+    let t7: AuditTrace = AuditTrace.empty()
+    let (_, o7): (Req, Outcome) = apply_put(
+        "qs",
+        qs_put,
+        "real",
+        move req_headers_query(Vec.new(), "a=1"),
+        mut t7,
+    )
+    assert o7 is Outcome.Reject { status: 403u16, reason: "secret_required" }
+    let t8: AuditTrace = AuditTrace.empty()
+    let (r8, o8): (Req, Outcome) = apply_put(
+        "qs",
+        qs_ignore,
+        "real",
+        move req_headers_query(Vec.new(), "a=1"),
+        mut t8,
+    )
+    assert o8 is Outcome.Continue
+    assert r8.query == "a=1"
+}
+
+test "Whole pattern ignores on_missing and still applies" {
+    let put: Put = put_for(
+        Target.Header { name: "authorization" },
+        Pattern.Whole,
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let trace: AuditTrace = AuditTrace.empty()
+    let (out, outcome): (Req, Outcome) = apply_put(
+        "inject",
+        put,
+        "real",
+        move req_headers_query(Vec.new(), ""),
+        mut trace,
+    )
+    assert outcome is Outcome.Continue
+    assert out.headers[0].value == "real"
+}
+
+test "put audit lines never contain resolved values" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    for _ in 0..12 {
+        let secret: str = "real-secret-${rng.below(1_000_000_000u64)}-${seed}"
+        let put: Put = put_for(
+            Target.Header { name: "authorization" },
+            Pattern.Literal { dummy: "dummy" },
+            tpl_bearer(),
+            OnMissing.Fail,
+        )
+        let trace: AuditTrace = AuditTrace.empty()
+        let (_, outcome): (Req, Outcome) = apply_put(
+            "openrouter",
+            put,
+            secret,
+            move req_headers_query([s_header("Authorization", "Bearer dummy")], ""),
+            mut trace,
+        )
+        assert outcome is Outcome.Continue
+        let line: str = format_entry("example.com", "GET", "/x", trace, 200u16, 1u64, "")
+        assert !std.text.contains(line, secret)
+        assert std.text.contains(line, "\"name\":\"openrouter\"")
+        assert std.text.contains(line, "\"action\":\"put\"")
+    }
+}
+
+test "put cache reads file re-reads after ttl and keeps last good" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.write("/secret", std.bytes.of_str("real-v1\n"))?
+        let cache: PutCache = PutCache.new()
+        assert cache.resolve("s1", Value.File { path: "/secret", ttl_ms: 60_000u64 }) is Option.Some { value: "real-v1" }
+        std.sys.Fs.write("/secret", std.bytes.of_str("real-v2\r\n"))?
+        std.sys.Clock.Test.advance(std.time.nanos(59_000_000_000))
+        assert cache.resolve("s1", Value.File { path: "/secret", ttl_ms: 60_000u64 }) is Option.Some { value: "real-v1" }
+        std.sys.Clock.Test.advance(std.time.nanos(1_000_000_000))
+        assert cache.resolve("s1", Value.File { path: "/secret", ttl_ms: 60_000u64 }) is Option.Some { value: "real-v2" }
+        std.sys.Fs.remove("/secret")?
+        std.sys.Clock.Test.advance(std.time.nanos(120_000_000_000))
+        assert cache.resolve("s1", Value.File { path: "/secret", ttl_ms: 60_000u64 }) is Option.Some { value: "real-v2" }
+        std.sys.Fs.write("/secret", std.bytes.of_str("fixed"))?
+        std.sys.Clock.Test.advance(std.time.nanos(120_000_000_000))
+        assert cache.resolve("s1", Value.File { path: "/secret", ttl_ms: 60_000u64 }) is Option.Some { value: "fixed" }
+    }
+}
+
+test "put cache fails closed when never loaded and wipes cleanly" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let cache: PutCache = PutCache.new()
+        assert cache.resolve("missing", Value.File { path: "/missing", ttl_ms: 1_000u64 }) is Option.None
+        assert cache.resolve("literal", Value.Literal { text: "lit" }) is Option.Some { value: "lit" }
+        std.sys.Fs.write("/empty", std.bytes.of_str(""))?
+        assert cache.resolve("empty", Value.File { path: "/empty", ttl_ms: 1_000u64 }) is Option.None
+        std.sys.Fs.write("/good", std.bytes.of_str("good"))?
+        assert cache.resolve("good", Value.File { path: "/good", ttl_ms: 1_000u64 }) is Option.Some { value: "good" }
+        cache.wipe()
+        assert cache.items.len() == 3u64
+        assert cache.items[2].value.len() == 0u64
+        assert !cache.items[2].has_value
+    }
+}
+
+test "old swap equivalence across random tokens and headers" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let names: [str] = ["Authorization", "X-Api-Key", "X-Other"]
+    for _ in 0..16 {
+        let token: str = "dummy-${rng.below(1000u64)}"
+        let real: str = "real-${rng.below(1000u64)}"
+        let scope_all: bool = rng.below(2u64) == 0u64
+        let headers: Vec<Header> = Vec.new()
+        for j in 0..3 {
+            let val: str = if rng.below(2u64) == 0u64 {
+                "prefix ${token} suffix"
+            } else {
+                "no match"
+            }
+            headers.push(s_header(names[j], val))
+        }
+        let target: Target = if scope_all {
+            Target.AllHeaders
+        } else {
+            Target.Header { name: "authorization" }
+        }
+        let put: Put = put_for(target, Pattern.Literal { dummy: token.clone() }, tpl_value(), OnMissing.Fail)
+        let trace: AuditTrace = AuditTrace.empty()
+        let (out, outcome): (Req, Outcome) = apply_put(
+            "s1",
+            put,
+            real.clone(),
+            move req_headers_query(headers.clone(), ""),
+            mut trace,
+        )
+        for j in 0..3 {
+            let scoped: bool = scope_all || j == 0u64
+            if scoped {
+                assert out.headers[j].value == std.text.replace(headers[j].value, token, real)
+            } else {
+                assert out.headers[j].value == headers[j].value
+            }
+        }
+        let had_token: bool = false
+        for j in 0..3 {
+            let scoped: bool = scope_all || j == 0u64
+            if scoped && std.text.contains(headers[j].value, token) {
+                had_token = true
+            }
+        }
+        if had_token {
+            assert outcome is Outcome.Continue
+            assert trace.records[0].action == "continue"
+        } else {
+            assert outcome is Outcome.Reject { status: 403u16, reason: "secret_required" }
+            assert trace.records[0].action == "reject"
+        }
+    }
+}

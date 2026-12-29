@@ -827,7 +827,7 @@ priv fn parse_log(v: toml.Value) -> LogConfig fails { ConfigError } {
     LogConfig { level: opt_str(v, "level", "info") }
 }
 
-/// Syntax-only parse: no cross-section validation. Used by parse-level tests and load_config.
+/// Syntax-only parse: no cross-section validation. Used by parse-level tests.
 pub fn parse_config_unchecked(text: str) -> Config fails { ConfigError } {
     let root: toml.Value = try {
         toml.parse(text)?
@@ -912,29 +912,11 @@ priv fn validate_value(value: Value, ctx: str) fails { ConfigError } {
             if path.len() == 0u64 { fail cfg_fail("$ctx.path: must not be empty") }
             if ttl_ms == 0u64 { fail cfg_fail("$ctx.ttl: must be > 0") }
         }
-        .OAuth2 { grant: _, token_endpoint, client_id, client_secret, refresh_token, scopes } => {
-            if token_endpoint.len() == 0u64 {
-                fail cfg_fail("$ctx.token_endpoint: must not be empty")
-            }
-            if !std.text.starts_with(token_endpoint, "https://") {
-                fail cfg_fail("$ctx.token_endpoint: must be an https URL")
-            }
-            validate_secret_ref(client_id, "$ctx.client_id")?
-            validate_secret_ref(client_secret, "$ctx.client_secret")?
-            match refresh_token {
-                Option.Some(r) => validate_secret_ref(r, "$ctx.refresh_token")?,
-                Option.None => {}
-            }
-            for s in scopes {
-                if s.len() == 0u64 { fail cfg_fail("$ctx.scopes: empty scope") }
-            }
+        .OAuth2 { .. } => {
+            fail cfg_fail("$ctx: source type not implemented until R4")
         }
-        .Gcp { variant: _, adc_path, scopes } => {
-            if adc_path.len() == 0u64 { fail cfg_fail("$ctx.adc_path: must not be empty") }
-            if scopes.len() == 0u64 { fail cfg_fail("$ctx.scopes: must not be empty") }
-            for s in scopes {
-                if s.len() == 0u64 { fail cfg_fail("$ctx.scopes: empty scope") }
-            }
+        .Gcp { .. } => {
+            fail cfg_fail("$ctx: source type not implemented until R4")
         }
     }
 }
@@ -943,7 +925,6 @@ priv fn validate_attach(attach: Attach, ctx: str) fails { ConfigError } {
     match attach {
         .Put { put } => {
             validate_value(put.value, "$ctx.put.source")?
-            fail cfg_fail("$ctx.put: not implemented until R2")
         }
         .Hmac { hmac: _ } => {
             fail cfg_fail("$ctx.hmac: not implemented until R5")

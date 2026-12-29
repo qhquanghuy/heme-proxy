@@ -1,0 +1,371 @@
+namespace heme_proxy;
+
+@derive(std.Eq)
+pub struct PutValueItem {
+    pub cache_key: str,
+    pub has_value: bool,
+    pub value: str,
+    pub expires_at_ns: u64,
+}
+
+@derive(std.Eq)
+pub struct PutCache {
+    pub items: Vec<PutValueItem>,
+}
+
+pub fn PutCache.new() -> PutCache {
+    PutCache { items: Vec.new() }
+}
+
+/// Zeroizes cached secret values in place before the cache is released.
+pub fn PutCache.wipe(mut cache: PutCache) {
+    for item in mut cache.items {
+        std.text.zeroize(mut item.value)
+        item.has_value = false
+        item.expires_at_ns = 0u64
+    }
+}
+
+fn trim_eol(s: str) -> str {
+    let bytes: [u8] = s
+    let end: u64 = loop (e: u64 = bytes.len) {
+        if e == 0u64 { break 0u64 }
+        let b: u8 = bytes[e - 1u64]
+        if b == 10u8 || b == 13u8 { continue(e - 1u64) }
+        break e
+    }
+    s[0u64..end].clone()
+}
+
+/// Resolves a Put source. File sources re-read after TTL; a failed read keeps the last good
+/// value. Literal sources are returned directly. OAuth2/Gcp are rejected at config load.
+pub fn PutCache.resolve(
+    mut cache: PutCache,
+    cache_key: str,
+    value: Value,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match value {
+        .Literal { text } => Option.Some(text.clone()),
+        .OAuth2 { .. } => Option.None,
+        .Gcp { .. } => Option.None,
+        .File { path, ttl_ms } => resolve_file(mut cache, cache_key, path, ttl_ms),
+    }
+}
+
+priv fn resolve_file(
+    mut cache: PutCache,
+    cache_key: str,
+    path: str,
+    ttl_ms: u64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let idx: Option<u64> = Option.None
+    for i in 0..cache.items.len() {
+        if cache.items[i].cache_key == cache_key {
+            idx = Option.Some(i)
+            break
+        }
+    }
+    let slot: u64 = match idx {
+        Option.Some(i) => i,
+        Option.None => {
+            cache.items.push(PutValueItem {
+                cache_key: cache_key.clone(),
+                has_value: false,
+                value: "",
+                expires_at_ns: 0u64,
+            })
+            cache.items.len() - 1u64
+        }
+    }
+    if cache.items[slot].has_value && now_ns < cache.items[slot].expires_at_ns {
+        return Option.Some(cache.items[slot].value.clone())
+    }
+    let read_res: Option<str> = try {
+        let bytes: Vec<u8> = std.sys.Fs.read(path)?
+        Option.Some(std.bytes.to_str(bytes.view_of())?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    match read_res {
+        Option.Some(raw) => {
+            let trimmed: str = trim_eol(raw)
+            if trimmed.len() > 0u64 {
+                cache.items[slot].has_value = true
+                cache.items[slot].value = trimmed
+                cache.items[slot].expires_at_ns = now_ns.saturating_add(ttl_ms.saturating_mul(1_000_000u64))
+                return Option.Some(cache.items[slot].value.clone())
+            }
+            fallback_value(cache, slot, path)
+        }
+        Option.None => fallback_value(cache, slot, path),
+    }
+}
+
+priv fn fallback_value(cache: PutCache, slot: u64, path: str) -> Option<str> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("heme-proxy: secret source '$path' read failed")
+    if cache.items[slot].has_value {
+        Option.Some(cache.items[slot].value.clone())
+    } else {
+        Option.None
+    }
+}
+
+pub fn format_put_value(tpl: Tpl, value: str) -> str {
+    let out: str = ""
+    for i in 0..tpl.parts.len() {
+        match tpl.parts[i] {
+            .Lit { text } => out.push(text),
+            .Var { name } => if name == "value" { out.push(value) },
+        }
+    }
+    out
+}
+
+/// Substring replacement of every non-overlapping occurrence of `needle` with `replacement`.
+pub fn replace_all(haystack: str, needle: str, replacement: str) -> (str, u64) {
+    if needle.len() == 0u64 {
+        return (haystack.clone(), 0u64)
+    }
+    let out: str = ""
+    let count: u64 = 0u64
+    let cursor: u64 = 0u64
+    loop (from: u64 = 0u64) {
+        let found: Option<u64> = try {
+            Option.Some(std.text.find_from(haystack, needle, from)?)
+        } catch {
+            NotFound {} => Option.None,
+        }
+        match found {
+            Option.Some(at) => {
+                out.push(haystack[cursor..at])
+                out.push(replacement)
+                count = count + 1u64
+                cursor = at + needle.len()
+                continue(cursor)
+            }
+            Option.None => {
+                out.push(haystack[cursor..haystack.len()])
+                break
+            }
+        }
+    }
+    (out, count)
+}
+
+priv fn header_name_eq(a: str, b: str) -> bool {
+    std.text.lower(a) == std.text.lower(b)
+}
+
+priv fn set_header_whole(headers: Vec<Header>, name: str, value: str) -> Vec<Header> {
+    let out: Vec<Header> = Vec.new()
+    let found: bool = false
+    for i in 0..headers.len() {
+        let h: Header = headers[i]
+        if header_name_eq(h.name, name) {
+            if !found {
+                out.push(Header { name: h.name.clone(), value: value.clone() })
+                found = true
+            }
+        } else {
+            out.push(Header { name: h.name.clone(), value: h.value.clone() })
+        }
+    }
+    if !found {
+        out.push(Header { name: name.clone(), value: value.clone() })
+    }
+    out
+}
+
+pub fn apply_put_headers(
+    headers: Vec<Header>,
+    target: Target,
+    pattern: Pattern,
+    formatted: str,
+) -> (Vec<Header>, u64) {
+    let target_kind: Target = target.clone()
+    let pattern_kind: Pattern = pattern.clone()
+    match target_kind {
+        .Header { name } => match pattern_kind {
+            .Whole => (set_header_whole(headers, name, formatted), 1u64),
+            .Literal { dummy } => {
+                let out: Vec<Header> = Vec.new()
+                let count: u64 = 0u64
+                for i in 0..headers.len() {
+                    let h: Header = headers[i]
+                    if header_name_eq(h.name, name) {
+                        let (replaced, n): (str, u64) = replace_all(h.value, dummy, formatted)
+                        count = count + n
+                        out.push(Header { name: h.name.clone(), value: replaced })
+                    } else {
+                        out.push(Header { name: h.name.clone(), value: h.value.clone() })
+                    }
+                }
+                (out, count)
+            }
+        },
+        .AllHeaders => match pattern_kind {
+            .Whole => (headers.clone(), 0u64),
+            .Literal { dummy } => {
+                let out: Vec<Header> = Vec.new()
+                let count: u64 = 0u64
+                for i in 0..headers.len() {
+                    let h: Header = headers[i]
+                    let (replaced, n): (str, u64) = replace_all(h.value, dummy, formatted)
+                    count = count + n
+                    out.push(Header { name: h.name.clone(), value: replaced })
+                }
+                (out, count)
+            }
+        },
+        _ => (headers.clone(), 0u64),
+    }
+}
+
+pub fn apply_put_query(
+    query: str,
+    target: Target,
+    pattern: Pattern,
+    formatted: str,
+) -> (str, u64) {
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, formatted)
+    let target_kind: Target = target.clone()
+    let pattern_kind: Pattern = pattern.clone()
+    match target_kind {
+        .Query { param } => match pattern_kind {
+            .Whole => {
+                let parts: Vec<str> = if query.len() == 0u64 { Vec.new() } else { std.text.split(query, "&") }
+                let out: Vec<str> = Vec.new()
+                let found: bool = false
+                for i in 0..parts.len() {
+                    let part: str = parts[i]
+                    let (raw_key, _raw_value): (str, str) = try {
+                        let p: std.text.Pair = std.text.split_once(part, "=")?
+                        (p.before.clone(), p.after.clone())
+                    } catch {
+                        NotFound {} => (part.clone(), ""),
+                    }
+                    if raw_key == param {
+                        out.push("${param}=${encoded}")
+                        found = true
+                    } else {
+                        out.push(part.clone())
+                    }
+                }
+                if !found {
+                    out.push("${param}=${encoded}")
+                }
+                (std.text.join(out, "&"), 1u64)
+            }
+            .Literal { dummy } => {
+                if query.len() == 0u64 { return (query.clone(), 0u64) }
+                let parts: Vec<str> = std.text.split(query, "&")
+                let out: Vec<str> = Vec.new()
+                let count: u64 = 0u64
+                for i in 0..parts.len() {
+                    let part: str = parts[i]
+                    let (raw_key, raw_value): (str, str) = try {
+                        let p: std.text.Pair = std.text.split_once(part, "=")?
+                        (p.before.clone(), p.after.clone())
+                    } catch {
+                        NotFound {} => (part.clone(), ""),
+                    }
+                    if raw_key == param {
+                        let (replaced, n): (str, u64) = replace_all(raw_value, dummy, encoded)
+                        count = count + n
+                        if n > 0u64 {
+                            out.push("${raw_key}=${replaced}")
+                        } else {
+                            out.push(part.clone())
+                        }
+                    } else {
+                        out.push(part.clone())
+                    }
+                }
+                (std.text.join(out, "&"), count)
+            }
+        },
+        .QueryString => match pattern_kind {
+            .Literal { dummy } => replace_all(query, dummy, encoded),
+            .Whole => (query.clone(), 0u64),
+        },
+        _ => (query.clone(), 0u64),
+    }
+}
+
+/// Pure Put transform: applies pre-resolved value to the matched request.
+pub fn apply_put(
+    name: str,
+    put: Put,
+    resolved: str,
+    move req: Req,
+    mut trace: AuditTrace,
+) -> (Req, Outcome) {
+    let formatted: str = format_put_value(put.replacement, resolved)
+    let target: Target = put.target.clone()
+    let pattern: Pattern = put.pattern.clone()
+    let new_headers: Vec<Header> = req.headers.clone()
+    let new_query: str = req.query.clone()
+    let count: u64 = 0u64
+    match target {
+        .Header { .. } => {
+            let (hs, n): (Vec<Header>, u64) = apply_put_headers(req.headers, target, pattern, formatted)
+            new_headers = hs
+            count = n
+        }
+        .AllHeaders => {
+            let (hs, n): (Vec<Header>, u64) = apply_put_headers(req.headers, target, pattern, formatted)
+            new_headers = hs
+            count = n
+        }
+        .Query { .. } => {
+            let (q, n): (str, u64) = apply_put_query(req.query, target, pattern, formatted)
+            new_query = q
+            count = n
+        }
+        .QueryString => {
+            let (q, n): (str, u64) = apply_put_query(req.query, target, pattern, formatted)
+            new_query = q
+            count = n
+        }
+    }
+    let out_req: Req = Req {
+        host: req.host.clone(),
+        method: req.method.clone(),
+        path: req.path.clone(),
+        port: req.port,
+        query: new_query,
+        tls: req.tls,
+        headers: new_headers,
+        body: req.body.clone(),
+    }
+    let whole: bool = match pattern {
+        .Whole => true,
+        .Literal { .. } => false,
+    }
+    if !whole && count == 0u64 {
+        match put.on_missing {
+            .Fail => {
+                let annotations: Vec<Annotation> = [
+                    Annotation { key: "reason", value: "secret_required" },
+                ]
+                trace.record(name.clone(), "reject", move annotations)
+                return (out_req, Outcome.Reject { status: 403u16, reason: "secret_required" })
+            }
+            .Ignore => {
+                let annotations: Vec<Annotation> = [
+                    Annotation { key: "action", value: "skip" },
+                ]
+                trace.record(name.clone(), "continue", move annotations)
+                return (out_req, Outcome.Continue)
+            }
+        }
+    }
+    let annotations: Vec<Annotation> = [
+        Annotation { key: "action", value: "put" },
+    ]
+    trace.record(name.clone(), "continue", move annotations)
+    (out_req, Outcome.Continue)
+}

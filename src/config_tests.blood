@@ -308,8 +308,26 @@ test "example config syntax parses" {
     }
 }
 
-test "put and hmac attaches are rejected by validation until implemented" {
-    assert config_error_contains(example_config(), "not implemented until R2")
+test "put file/literal validate; hmac and oauth2/gcp sources fail closed" {
+    let put_ok: str = "${minimal_header()}
+[[auth]]
+name = \"file-put\"
+match = { host = \"api.test\", require_tls = true }
+[auth.put]
+target = { header = \"authorization\" }
+format = \"Bearer {value}\"
+source = { type = \"file\", path = \"/tmp/key\", ttl = \"1m\" }
+[[auth]]
+name = \"literal-put\"
+match = { host = \"other.test\", require_tls = true }
+[auth.put]
+target = { all_headers = true }
+pattern = { literal = \"dummy\" }
+on_missing = \"ignore\"
+source = { type = \"literal\", text = \"injected\" }
+"
+    let ok: Config = parse_config(put_ok)?
+    assert ok.auths.len() == 2u64
     let hmac_only: str = "${minimal_header()}
 [[auth]]
 name = \"signer\"
@@ -323,6 +341,17 @@ key = { type = \"file\", path = \"/run/key\", encoding = \"hex\" }
 "
     assert rejects_syntax_config(hmac_only) == false
     assert config_error_contains(hmac_only, "not implemented until R5")
+    assert config_error_contains(example_config(), "source type not implemented until R4")
+    let gcp_only: str = "${minimal_header()}
+[[auth]]
+name = \"gcp\"
+match = { host = \"*.googleapis.com\", require_tls = true }
+[auth.put]
+target = { header = \"authorization\" }
+source = { type = \"gcp\", variant = \"adc\", adc_path = \"/adc.json\", scopes = [\"scope\"] }
+"
+    assert rejects_syntax_config(gcp_only) == false
+    assert config_error_contains(gcp_only, "source type not implemented until R4")
 }
 
 test "example config round-trips through toml formatter" {
@@ -510,13 +539,15 @@ account_id = \"508266127363\"
 role_name = \"ReadOnlyAccess\"
 cache_dir = \"/var/lib/heme-proxy/sso-cache\"
 "
-    assert config_error_contains(put_first, "not implemented until R2")
+    let ok: Config = parse_config(put_first)?
+    assert ok.auths.len() == 2u64
     let disjoint: str = std.text.replace(
         aws_first,
         "match = { host = \"*.amazonaws.com\", require_tls = true }\n[auth.put]",
         "match = { host = \"other.test\", require_tls = true }\n[auth.put]",
     )
-    assert config_error_contains(disjoint, "not implemented until R2")
+    let ok2: Config = parse_config(disjoint)?
+    assert ok2.auths.len() == 2u64
 }
 
 test "overlapping signing entries are rejected" {

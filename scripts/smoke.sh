@@ -47,6 +47,7 @@ openssl x509 -req -in "$d/server.csr" -CA "$d/ca/ca.crt" -CAkey "$d/ca/ca.key" \
   -CAcreateserial -out "$d/server.crt" -days 1 -extfile "$d/ext.cnf" >/dev/null 2>&1
 
 printf '%s' "$real" >"$d/real-openrouter"
+printf '%s' 'smoke-injected-key' >"$d/real-inject"
 printf '%s' '{"type":"authorized_user","client_id":"cid","client_secret":"sec","refresh_token":"ref"}' >"$d/adc.json"
 
 cat >"$d/echo.py" <<'PY'
@@ -92,6 +93,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         out = json.dumps({"method": self.command, "path": self.path,
                           "authorization": self.headers.get("Authorization"),
+                          "x-injected": self.headers.get("X-Injected"),
                           "x-amz-security-token": self.headers.get("X-Amz-Security-Token"),
                           "body": body.decode("utf-8", "replace")}).encode()
         self.send_response(200)
@@ -153,6 +155,45 @@ action = "allow"
 host = "localhost"
 paths = ["/aws/*"]
 action = "allow"
+[[gate.rule]]
+host = "localhost"
+paths = ["/inject/*"]
+action = "allow"
+[[gate.rule]]
+host = "localhost"
+paths = ["/missing/*"]
+action = "allow"
+
+[[auth]]
+name = "swap-openrouter"
+match = { host = "localhost", paths = ["/api/v1/*"], require_tls = true }
+[auth.put]
+target = { header = "authorization" }
+pattern = { literal = "${dummy}" }
+on_missing = "fail"
+source = { type = "file", path = "$d/real-openrouter", ttl = "1m" }
+
+[[auth]]
+name = "missing-secret"
+match = { host = "localhost", paths = ["/missing/*"], require_tls = true }
+[auth.put]
+target = { header = "authorization" }
+source = { type = "file", path = "$d/missing-secret", ttl = "1m" }
+
+[[auth]]
+name = "inject-header"
+match = { host = "localhost", paths = ["/inject/header"], require_tls = true }
+[auth.put]
+target = { header = "x-injected" }
+format = "Bearer {value}"
+source = { type = "file", path = "$d/real-inject", ttl = "1m" }
+
+[[auth]]
+name = "inject-query"
+match = { host = "localhost", paths = ["/inject/query"], require_tls = true }
+[auth.put]
+target = { query = "key" }
+source = { type = "literal", text = "a b+c" }
 
 [[auth]]
 name = "aws-smoke"
@@ -194,9 +235,41 @@ local_curl=(curl -sS --max-time 5 --cacert "$d/ca/ca.crt" --connect-to "localhos
 
 out=$("${local_curl[@]}" -H "Authorization: Bearer ${dummy}" "https://localhost:${target_port}/api/v1/chat/completions")
 grep -Fq '"path": "/api/v1/chat/completions"' <<<"$out"
-echo "ok   gate allow rule forwards through TLS MITM"
+grep -Fq '"authorization": "Bearer '"${real}"'"' <<<"$out"
+echo "ok   secret swap replaces dummy header through TLS MITM"
 
-"${local_curl[@]}" -N "https://localhost:${target_port}/api/v1/sse" >"$d/sse.out" &
+missing_code=$("${local_curl[@]}" -o "$d/required.body" -w '%{http_code}' "https://localhost:${target_port}/api/v1/chat/completions")
+[[ "$missing_code" == "403" ]]
+grep -Fq 'secret_required' "$d/required.body"
+echo "ok   on_missing fail rejects missing dummy with 403"
+
+unavail_code=$("${local_curl[@]}" -H "Authorization: Bearer any" -o "$d/unavail.body" -w '%{http_code}' \
+  "https://localhost:${target_port}/missing/x")
+[[ "$unavail_code" == "500" ]]
+grep -Fq 'secret_unavailable' "$d/unavail.body"
+echo "ok   missing secret file fails closed with 500"
+
+out=$("${local_curl[@]}" "https://localhost:${target_port}/inject/header")
+grep -Fq '"x-injected": "Bearer smoke-injected-key"' <<<"$out"
+echo "ok   Whole header inject adds absent header with format"
+
+out=$("${local_curl[@]}" -H "X-Injected: old" "https://localhost:${target_port}/inject/header")
+grep -Fq '"x-injected": "Bearer smoke-injected-key"' <<<"$out"
+if grep -Fq '"x-injected": "old"' <<<"$out"; then
+  echo "FAIL Whole header overwrite left old value" >&2
+  exit 1
+fi
+echo "ok   Whole header inject overwrites existing header"
+
+out=$("${local_curl[@]}" "https://localhost:${target_port}/inject/query?x=1")
+grep -Fq '"path": "/inject/query?x=1&key=a%20b%2Bc"' <<<"$out"
+echo "ok   Whole query inject appends encoded value"
+
+out=$("${local_curl[@]}" "https://localhost:${target_port}/inject/query?key=old&x=1")
+grep -Fq '"path": "/inject/query?key=a%20b%2Bc&x=1"' <<<"$out"
+echo "ok   Whole query inject replaces existing encoded value"
+
+"${local_curl[@]}" -N -H "Authorization: Bearer ${dummy}" "https://localhost:${target_port}/api/v1/sse" >"$d/sse.out" &
 sse_pid=$!
 saw_first=0
 for _ in $(seq 1 10); do
@@ -263,6 +336,14 @@ echo "ok   metrics endpoint responds"
 
 if grep -Fq "$real" "$d/proxy.log" || grep -Fq "$real" "$d/config.toml"; then
   echo "FAIL secret leaked into log or config" >&2
+  exit 1
+fi
+if grep -Fq "smoke-injected-key" "$d/proxy.log" || grep -Fq "smoke-injected-key" "$d/config.toml"; then
+  echo "FAIL injected secret leaked into log or config" >&2
+  exit 1
+fi
+if grep -Fq "a b+c" "$d/proxy.log"; then
+  echo "FAIL query inject value leaked into log" >&2
   exit 1
 fi
 if grep -Fq "smoke-aws-secret-key-123" "$d/proxy.log" || grep -Fq "smoke-aws-session-token-456" "$d/proxy.log" || grep -Fq "smoke-sso-access-token" "$d/proxy.log"; then
