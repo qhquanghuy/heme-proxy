@@ -869,16 +869,9 @@ priv fn serve_https_connection(
     ca_der: Vec<u8>,
     ca_key: [u8; 32],
     validity: tls.CertValidity,
+    leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
+    mut poller: std.sys.Poller,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let poller: std.sys.Poller = std.sys.Poll.open() catch {
-        std.sys.IoError { .. } => {
-            std.sys.Net.close_quiet(move conn)
-            return
-        }
-    }
-    defer {
-        let _ = try std.sys.Poll.close(mut poller)
-    }
     let reg: Result<(), std.sys.IoError> = try {
         std.sys.Poll.register_fd(mut poller, conn.borrow(), HTTPS_CLIENT_TOKEN, std.sys.Interest.of(.Readable))?
         Result.Ok(())
@@ -922,10 +915,25 @@ priv fn serve_https_connection(
         std.sys.Net.close_quiet(move conn)
         return
     }
-    let leaf: GeneratedLeaf = leaf_for_pattern(host, validity, ca_der.view_of(), ca_key) catch {
-        CertsError { .. } => {
-            std.sys.Net.close_quiet(move conn)
-            return
+    let now_ms: u64 = https_now_ms()
+    let cached_leaf: Option<GeneratedLeaf> = std.sync.Shared.with_mutex<LeafCache, Option<GeneratedLeaf>>(
+        leaf_cache,
+        |mut c: LeafCache| -> Option<GeneratedLeaf> { c.get(host.clone(), now_ms) },
+    )
+    let leaf: GeneratedLeaf = match cached_leaf {
+        Option.Some(l) => l,
+        Option.None => {
+            let fresh: GeneratedLeaf = leaf_for_pattern(host.clone(), validity, ca_der.view_of(), ca_key) catch {
+                CertsError { .. } => {
+                    std.sys.Net.close_quiet(move conn)
+                    return
+                }
+            }
+            let stored: GeneratedLeaf = clone_leaf(fresh)
+            std.sync.Shared.with_mutex<LeafCache, ()>(leaf_cache, |mut c: LeafCache| -> () {
+                c.put(host.clone(), stored, now_ms)
+            })
+            fresh
         }
     }
     let names: Vec<str> = [host.clone()]
@@ -1039,12 +1047,28 @@ priv fn https_worker(
     ca_der: Vec<u8>,
     ca_key: [u8; 32],
     validity: tls.CertValidity,
+    leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
 ) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
     loop {
         if std.tasks.scope_cancelled() { return 0u8 }
         match (try job_ch.recv()).ok() {
             Option.Some(conn) => {
-                serve_https_connection(move conn, cfg, internal_port, ca_der, ca_key, validity)
+                serve_https_connection(
+                    move conn,
+                    cfg,
+                    internal_port,
+                    ca_der,
+                    ca_key,
+                    validity,
+                    leaf_cache,
+                    mut poller,
+                )
             }
             Option.None => return 0u8,
         }
@@ -1208,12 +1232,20 @@ pub fn run_https_server(
             .Full { item } | .Closed { item } => item.close(),
         },
     }
+    let leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>> = std.sync.Shared.new_mutex<LeafCache>(
+        LeafCache.new(LEAF_CACHE_CAPACITY, LEAF_CACHE_TTL_MS),
+    )
     let run_res: bool = scope {
         let token = std.tasks.scope_token()
+        let cpus: u64 = std.tasks.Tasks.width()
+        let workers_n: u64 = std.num.max<u64>(
+            16u64,
+            std.num.min<u64>(64u64, std.u64.saturating_mul(cpus, 8u64)),
+        )
         let workers: Vec<std.tasks.Task<u8, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<u8, std.tasks.NoError>>()
-        for _ in 0..16u64 {
+        for _ in 0..workers_n {
             let w: std.tasks.Task<u8, std.tasks.NoError> = fork {
-                https_worker(job_ch, cfg, backend_port, ca_der, ca_key, validity)
+                https_worker(job_ch, cfg, backend_port, ca_der, ca_key, validity, leaf_cache)
             }
             workers.push_linear(move w)
         }
@@ -1234,6 +1266,9 @@ pub fn run_https_server(
         }
         front_rc == 0u8 && backend_rc == 0u8
     }
+    std.sync.Shared.release_mutex_with<LeafCache>(move leaf_cache, |move c: LeafCache| {
+        c.wipe()
+    })
     if run_res { 0u8 } else { 1u8 }
 }
 

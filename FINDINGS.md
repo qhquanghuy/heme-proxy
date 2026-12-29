@@ -253,3 +253,17 @@
   identical timestamp/signature headers. Flake: no hmac option surface yet (hand-written
   TOML); generator unchanged for personal/anymind. Local check script validates HMAC
   signature+timestamp against a Python oracle and checks key leaks.
+
+## Performance pass (post-R5)
+
+- Added bounded LRU leaf certificate cache (`src/tls/leaf_cache.blood`, 256 entries,
+  1h TTL, wiped on HTTPS server release): avoids P-256 leaf keygen/ECDSA sign/PEM
+  encode per TLS connection; cache keyed by SNI host, entries cloned (~KB) on hit.
+- HTTPS MITM worker pool now scales with available Blood task width: 16–64 workers
+  (`max(16, min(64, cpus * 8))`) instead of hard-coded 16, reducing long-lived
+  streaming/TLS connection starvation while keeping bounded thread memory.
+- Each HTTPS worker opens one poller and reuses it across connections instead of
+  opening/closing an epoll fd per connection (epoll auto-removes closed fds).
+- Note: Blood 0.0.26 `PoolTasks` is OS-thread backed, and pkg/http already prefers
+  io_uring on Linux where supported; a full single/few-loop connection multiplexer
+  remains future work.

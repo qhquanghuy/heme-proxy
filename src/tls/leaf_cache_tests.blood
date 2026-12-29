@@ -1,0 +1,41 @@
+namespace heme_proxy;
+
+priv fn lc_leaf(tag: str) -> GeneratedLeaf {
+    GeneratedLeaf {
+        chain_pem: std.bytes.of_str("chain-${tag}"),
+        key_pem: std.bytes.of_str("key-${tag}"),
+    }
+}
+
+test "leaf cache returns clone on hit and misses after ttl" {
+    let cache: LeafCache = LeafCache.new(4u64, 1_000u64)
+    cache.put("api.example.com", lc_leaf("a"), 100u64)
+    let hit: Option<GeneratedLeaf> = cache.get("api.example.com", 500u64)
+    let Option.Some(leaf) = hit else { assert false; return }
+    assert (std.bytes.to_str(leaf.chain_pem.view_of()) ?? "") == "chain-a"
+    assert (std.bytes.to_str(leaf.key_pem.view_of()) ?? "") == "key-a"
+    assert cache.get("api.example.com", 1_100u64) is Option.None
+    assert cache.get("other.example.com", 500u64) is Option.None
+}
+
+test "leaf cache evicts least recently used at capacity" {
+    let cache: LeafCache = LeafCache.new(2u64, 10_000u64)
+    cache.put("a.test", lc_leaf("a"), 1u64)
+    cache.put("b.test", lc_leaf("b"), 2u64)
+    assert cache.get("a.test", 3u64) is Option.Some { .. }
+    cache.put("c.test", lc_leaf("c"), 4u64)
+    assert cache.get("a.test", 5u64) is Option.Some { .. }
+    assert cache.get("b.test", 5u64) is Option.None
+    assert cache.get("c.test", 5u64) is Option.Some { .. }
+}
+
+test "leaf cache replaces same host and wipes keys" {
+    let cache: LeafCache = LeafCache.new(2u64, 10_000u64)
+    cache.put("a.test", lc_leaf("a"), 1u64)
+    cache.put("a.test", lc_leaf("b"), 2u64)
+    assert cache.entries.len() == 1u64
+    let Option.Some(leaf) = cache.get("a.test", 3u64) else { assert false; return }
+    assert (std.bytes.to_str(leaf.key_pem.view_of()) ?? "") == "key-b"
+    cache.wipe()
+    assert cache.entries.len() == 0u64
+}

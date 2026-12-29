@@ -1,0 +1,90 @@
+namespace heme_proxy;
+
+pub const LEAF_CACHE_CAPACITY: u64 = 256u64
+pub const LEAF_CACHE_TTL_MS: u64 = 3_600_000u64
+
+pub struct LeafCacheEntry {
+    pub host: str
+    pub leaf: GeneratedLeaf
+    pub expires_at_ms: u64
+    pub last_used_ms: u64
+}
+
+pub struct LeafCache {
+    pub entries: Vec<LeafCacheEntry>
+    pub capacity: u64
+    pub ttl_ms: u64
+}
+
+pub fn clone_leaf(leaf: GeneratedLeaf) -> GeneratedLeaf {
+    GeneratedLeaf {
+        chain_pem: leaf.chain_pem.clone(),
+        key_pem: leaf.key_pem.clone(),
+    }
+}
+
+pub fn LeafCache.new(capacity: u64, ttl_ms: u64) -> LeafCache {
+    let cap: u64 = if capacity == 0u64 { 1u64 } else { capacity }
+    let ttl: u64 = if ttl_ms == 0u64 { 1u64 } else { ttl_ms }
+    LeafCache { entries: Vec.new(), capacity: cap, ttl_ms: ttl }
+}
+
+/// Zeroizes cached leaf private keys and releases entries.
+pub fn LeafCache.wipe(mut cache: LeafCache) {
+    for i in 0..cache.entries.len() {
+        std.Vec.zeroize(mut cache.entries[i].leaf.key_pem)
+    }
+    cache.entries.clear()
+}
+
+/// Returns a cached leaf clone when present and unexpired, refreshing its recency.
+pub fn LeafCache.get(mut cache: LeafCache, host: str, now_ms: u64) -> Option<GeneratedLeaf> {
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].host == host {
+            if now_ms < cache.entries[i].expires_at_ms {
+                cache.entries[i].last_used_ms = now_ms
+                let leaf: GeneratedLeaf = clone_leaf(cache.entries[i].leaf)
+                return Option.Some(leaf)
+            }
+            return Option.None
+        }
+    }
+    Option.None
+}
+
+/// Inserts/replaces a leaf, evicting the least-recently-used entry when full.
+pub fn LeafCache.put(mut cache: LeafCache, host: str, leaf: GeneratedLeaf, now_ms: u64) {
+    let expires: u64 = now_ms.saturating_add(cache.ttl_ms)
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].host == host {
+            std.Vec.zeroize(mut cache.entries[i].leaf.key_pem)
+            cache.entries[i].leaf = clone_leaf(leaf)
+            cache.entries[i].expires_at_ms = expires
+            cache.entries[i].last_used_ms = now_ms
+            return
+        }
+    }
+    if cache.entries.len() < cache.capacity {
+        cache.entries.push(LeafCacheEntry {
+            host: host.clone(),
+            leaf: clone_leaf(leaf),
+            expires_at_ms: expires,
+            last_used_ms: now_ms,
+        })
+        return
+    }
+    let victim: u64 = 0u64
+    let oldest: u64 = cache.entries[0].last_used_ms
+    for i in 1..cache.entries.len() {
+        if cache.entries[i].last_used_ms < oldest {
+            victim = i
+        }
+    }
+    std.Vec.zeroize(mut cache.entries[victim].leaf.key_pem)
+    cache.entries[victim] = LeafCacheEntry {
+        host: host.clone(),
+        leaf: clone_leaf(leaf),
+        expires_at_ms: expires,
+        last_used_ms: now_ms,
+    }
+}
