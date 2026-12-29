@@ -385,6 +385,34 @@ test "example config round-trips through toml formatter" {
     }
 }
 
+test "passthrough gate rule is host-only and proxy defaults are core-owned" {
+    let base: str = "${minimal_header()}
+[[gate.rule]]
+host = \"*.raw.test\"
+action = \"passthrough\"
+"
+    let cfg: Config = parse_config(base)?
+    assert cfg.gate.rules.len() == 1u64
+    match cfg.gate.rules[0].action {
+        .Passthrough => {}
+        _ => assert false,
+    }
+    assert cfg.proxy.relay_idle_timeout_ms == 300_000u64
+    assert cfg.proxy.max_connections_per_worker == 1024u64
+    assert rejects_syntax_config(std.text.replace(base, "action = \"passthrough\"", "action = \"passthrough\"\nmethods = [\"GET\"]"))
+    assert rejects_syntax_config(std.text.replace(base, "action = \"passthrough\"", "action = \"passthrough\"\npaths = [\"/x\"]"))
+    assert rejects_syntax_config(std.text.replace(base, "action = \"passthrough\"", "action = \"passthrough\"\npath_regex = [\"^/x$\"]"))
+    assert rejects_syntax_config(std.text.replace(base, "action = \"passthrough\"", "action = \"passthrough\"\naccess_key_ids = [\"k\"]"))
+    assert rejects_syntax_config(std.text.replace(base, "action = \"passthrough\"", "action = \"passthrough\"\nstub = { status = 200, content_type = \"text/plain\", body = \"x\" }"))
+    assert rejects_syntax_config(std.text.replace(base, "passthrough", "deny"))
+
+    let tuned: str = std.text.replace(base, "upstream_deny_cidrs = [\"10.0.0.0/8\"]", "upstream_deny_cidrs = [\"10.0.0.0/8\"]\nrelay_idle_timeout_ms = 0\nmax_connections_per_worker = 16")
+    let cfg2: Config = parse_config(tuned)?
+    assert cfg2.proxy.relay_idle_timeout_ms == 0u64
+    assert cfg2.proxy.max_connections_per_worker == 16u64
+    assert rejects_config(std.text.replace(tuned, "max_connections_per_worker = 16", "max_connections_per_worker = 0"))
+}
+
 test "duration parsing accepts ms, s, m and h" {
     assert parse_duration_ms("500ms") == Option.Some(500u64)
     assert parse_duration_ms("30s") == Option.Some(30_000u64)

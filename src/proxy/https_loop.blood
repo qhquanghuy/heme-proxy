@@ -17,6 +17,7 @@ priv linear enum LoopConn {
         fd: std.os.Fd
         rx: std.bytes.Bytes
         deadline_ms: u64
+        started_ms: u64
     }
     Handshake {
         fd: std.os.Fd
@@ -43,6 +44,28 @@ priv linear enum LoopConn {
     }
     Closing {
         closing: tls.io.Closing
+    }
+    RawConnecting {
+        client: std.os.Fd
+        up: std.os.Fd
+        to_up: std.bytes.Bytes
+        deadline_ms: u64
+        host: str
+        start_ms: u64
+    }
+    RawRelay {
+        client: std.os.Fd
+        up: std.os.Fd
+        to_up: std.bytes.Bytes
+        to_up_at: u64
+        to_client: std.bytes.Bytes
+        to_client_at: u64
+        client_closed: bool
+        up_closed: bool
+        client_shutdown: bool
+        up_shutdown: bool
+        host: str
+        start_ms: u64
     }
 }
 
@@ -92,8 +115,14 @@ priv fn sync_loop_fd(
         }
     } else if was_reg {
         if wants[slot] == interest { return }
-        let _ = try { std.sys.Poll.modify_fd(mut poller, fd, token, interest)?; true } catch { std.sys.IoError { .. } => false }
-        wants[slot] = interest
+        let previous: std.sys.Interest = wants[slot]
+        let modified: bool = try {
+            std.sys.Poll.modify_fd(mut poller, fd, token, interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        wants[slot] = interest_after_modify(previous, interest, modified)
     } else {
         let ok: bool = try {
             std.sys.Poll.register_fd(mut poller, fd, token, interest)?
@@ -107,24 +136,32 @@ priv fn sync_loop_fd(
 }
 
 /// Updates poll registrations and the handshake timer for the state, consuming and returning it.
+priv fn loop_timer_set_ms(mut timers: std.sys.TimerHeap, slot: u64, deadline_ms: Option<u64>) {
+    match deadline_ms {
+        Option.Some(ms) => timers.set(slot, Option.Some(std.u64.saturating_mul(ms, 1_000_000u64))),
+        Option.None => timers.set(slot, Option.None),
+    }
+}
+
 priv fn apply_loop_interest(
     move c: LoopConn,
     slot: u64,
     gen: u32,
+    idle_timeout_ms: u64,
     mut poller: std.sys.Poller,
     mut client_reg: Vec<bool>,
     mut client_want: Vec<std.sys.Interest>,
     mut up_reg: Vec<bool>,
     mut up_want: Vec<std.sys.Interest>,
     mut timers: std.sys.TimerHeap,
-) -> LoopConn needs { std.sys.Poll } {
+) -> LoopConn needs { std.sys.Poll, std.sys.Clock } {
     let ctok: std.sys.Token = loop_token(slot, gen, 0u64)
     let utok: std.sys.Token = loop_token(slot, gen, 1u64)
     match move c {
-        LoopConn.Sni { fd, rx, deadline_ms } => {
+        LoopConn.Sni { fd, rx, deadline_ms, started_ms } => {
             sync_loop_fd(mut poller, fd.borrow(), ctok, std.sys.Interest.of(.Readable), mut client_reg, mut client_want, slot)
-            timers.set(slot, Option.Some(std.u64.saturating_mul(deadline_ms, 1_000_000u64)))
-            LoopConn.Sni { fd, rx, deadline_ms }
+            loop_timer_set_ms(mut timers, slot, Option.Some(deadline_ms))
+            LoopConn.Sni { fd, rx, deadline_ms, started_ms }
         }
         LoopConn.Handshake { fd, hs, rx, tx, tx_off, deadline_ms } => {
             let ci: std.sys.Interest = if tx_off < tx.len() {
@@ -133,7 +170,7 @@ priv fn apply_loop_interest(
                 std.sys.Interest.of(.Readable)
             }
             sync_loop_fd(mut poller, fd.borrow(), ctok, ci, mut client_reg, mut client_want, slot)
-            timers.set(slot, Option.Some(std.u64.saturating_mul(deadline_ms, 1_000_000u64)))
+            loop_timer_set_ms(mut timers, slot, Option.Some(deadline_ms))
             LoopConn.Handshake { fd, hs, rx, tx, tx_off, deadline_ms }
         }
         LoopConn.Connecting { stream, up, deadline_ms } => {
@@ -144,7 +181,7 @@ priv fn apply_loop_interest(
             }
             sync_loop_fd(mut poller, stream.borrow_fd(), ctok, ci, mut client_reg, mut client_want, slot)
             sync_loop_fd(mut poller, up.borrow(), utok, std.sys.Interest.of(.Writable), mut up_reg, mut up_want, slot)
-            timers.set(slot, Option.Some(std.u64.saturating_mul(deadline_ms, 1_000_000u64)))
+            loop_timer_set_ms(mut timers, slot, Option.Some(deadline_ms))
             LoopConn.Connecting { stream, up, deadline_ms }
         }
         LoopConn.Relay {
@@ -167,7 +204,7 @@ priv fn apply_loop_interest(
                 to_up_at < to_up.len(),
             )
             sync_loop_fd(mut poller, up.borrow(), utok, ui, mut up_reg, mut up_want, slot)
-            timers.set(slot, Option.None)
+            loop_timer_set_ms(mut timers, slot, relay_idle_due_ms(https_now_ms(), idle_timeout_ms))
             LoopConn.Relay {
                 stream,
                 up,
@@ -188,13 +225,84 @@ priv fn apply_loop_interest(
             sync_loop_fd(mut poller, closing.borrow(), ctok, ci, mut client_reg, mut client_want, slot)
             up_reg[slot] = false
             up_want[slot] = std.sys.Interest.empty()
-            timers.set(slot, Option.None)
+            loop_timer_set_ms(mut timers, slot, Option.None)
             LoopConn.Closing { closing }
+        }
+        LoopConn.RawConnecting { client, up, to_up, deadline_ms, host, start_ms } => {
+            sync_loop_fd(mut poller, client.borrow(), ctok, std.sys.Interest.empty(), mut client_reg, mut client_want, slot)
+            sync_loop_fd(mut poller, up.borrow(), utok, std.sys.Interest.of(.Writable), mut up_reg, mut up_want, slot)
+            loop_timer_set_ms(mut timers, slot, Option.Some(deadline_ms))
+            LoopConn.RawConnecting { client, up, to_up, deadline_ms, host, start_ms }
+        }
+        LoopConn.RawRelay {
+            client,
+            up,
+            to_up,
+            to_up_at,
+            to_client,
+            to_client_at,
+            client_closed,
+            up_closed,
+            client_shutdown,
+            up_shutdown,
+            host,
+            start_ms,
+        } => {
+            let ci: std.sys.Interest = loop_interest(
+                !client_closed && to_up.is_empty(),
+                to_client_at < to_client.len(),
+            )
+            sync_loop_fd(mut poller, client.borrow(), ctok, ci, mut client_reg, mut client_want, slot)
+            let ui: std.sys.Interest = loop_interest(
+                !up_closed && to_client.is_empty(),
+                to_up_at < to_up.len(),
+            )
+            sync_loop_fd(mut poller, up.borrow(), utok, ui, mut up_reg, mut up_want, slot)
+            loop_timer_set_ms(mut timers, slot, relay_idle_due_ms(https_now_ms(), idle_timeout_ms))
+            LoopConn.RawRelay {
+                client,
+                up,
+                to_up,
+                to_up_at,
+                to_client,
+                to_client_at,
+                client_closed,
+                up_closed,
+                client_shutdown,
+                up_shutdown,
+                host,
+                start_ms,
+            }
         }
     }
 }
 
-priv fn close_loop_conn(move c: LoopConn) needs { std.sys.Net } {
+priv fn finish_raw_audit(host: str, start_ms: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let duration_ms: u64 = https_now_ms().saturating_sub(start_ms)
+    let _ = write_passthrough_entry(host, duration_ms)
+}
+
+priv fn close_raw_pair(
+    move client: std.os.Fd,
+    move up: std.os.Fd,
+    host: str,
+    start_ms: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    std.sys.Net.close_quiet(move client)
+    std.sys.Net.close_quiet(move up)
+    finish_raw_audit(host, start_ms)
+}
+
+priv fn close_raw_client(
+    move client: std.os.Fd,
+    host: str,
+    start_ms: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    std.sys.Net.close_quiet(move client)
+    finish_raw_audit(host, start_ms)
+}
+
+priv fn close_loop_conn(move c: LoopConn) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     match move c {
         LoopConn.Sni { fd, .. } => std.sys.Net.close_quiet(move fd),
         LoopConn.Handshake { fd, hs, .. } => {
@@ -210,6 +318,12 @@ priv fn close_loop_conn(move c: LoopConn) needs { std.sys.Net } {
             std.sys.Net.close_quiet(move up)
         }
         LoopConn.Closing { closing } => closing.close(),
+        LoopConn.RawConnecting { client, up, host, start_ms, .. } => {
+            close_raw_pair(move client, move up, host, start_ms)
+        }
+        LoopConn.RawRelay { client, up, host, start_ms, .. } => {
+            close_raw_pair(move client, move up, host, start_ms)
+        }
     }
 }
 
@@ -381,6 +495,236 @@ priv fn drive_relay(
     outcome
 }
 
+priv fn drive_raw_relay(
+    move client: std.os.Fd,
+    move up: std.os.Fd,
+    move to_up: std.bytes.Bytes,
+    to_up_at0: u64,
+    move to_client: std.bytes.Bytes,
+    to_client_at0: u64,
+    client_closed0: bool,
+    up_closed0: bool,
+    client_shutdown0: bool,
+    up_shutdown0: bool,
+    host: str,
+    start_ms: u64,
+) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let to_up_at: u64 = to_up_at0
+    let to_client_at: u64 = to_client_at0
+    let client_closed: bool = client_closed0
+    let up_closed: bool = up_closed0
+    let client_shutdown: bool = client_shutdown0
+    let up_shutdown: bool = up_shutdown0
+    let outcome: Option<LoopConn> = loop {
+        let progressed: bool = false
+        if to_up_at < to_up.len() {
+            match https_try_send_pending(up, to_up, mut to_up_at) {
+                RelayOp.Done => {
+                    to_up.clear()
+                    to_up_at = 0u64
+                    progressed = true
+                }
+                RelayOp.Progress => progressed = true,
+                RelayOp.Blocked => {}
+                RelayOp.Failed => {
+                    close_raw_pair(move client, move up, host.clone(), start_ms)
+                    break Option.None
+                }
+            }
+        }
+        if raw_should_shutdown_up(client_closed, to_up.is_empty(), up_shutdown) {
+            let res: Result<(), std.sys.IoError> = try {
+                std.sys.Net.shutdown_write(up)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err)
+            }
+            up_shutdown = true
+            progressed = true
+            let _ = res
+        }
+        if !up_closed && to_client.is_empty() {
+            let got: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.recv_upto(up, mut to_client, 16_384u64)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            match got {
+                Result.Ok(n) => {
+                    if n == 0u64 {
+                        up_closed = true
+                        progressed = true
+                    } else {
+                        progressed = true
+                    }
+                }
+                Result.Err(err) => {
+                    if !is_retryable_io(err) {
+                        up_closed = true
+                        progressed = true
+                    }
+                }
+            }
+        }
+        if raw_should_shutdown_client(up_closed, to_client.is_empty(), client_shutdown) {
+            let res: Result<(), std.sys.IoError> = try {
+                std.sys.Net.shutdown_write(client)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err)
+            }
+            client_shutdown = true
+            progressed = true
+            let _ = res
+        }
+        if to_client_at < to_client.len() {
+            match https_try_send_pending(client, to_client, mut to_client_at) {
+                RelayOp.Done => {
+                    to_client.clear()
+                    to_client_at = 0u64
+                    progressed = true
+                }
+                RelayOp.Progress => progressed = true,
+                RelayOp.Blocked => {}
+                RelayOp.Failed => {
+                    close_raw_pair(move client, move up, host.clone(), start_ms)
+                    break Option.None
+                }
+            }
+        }
+        if !client_closed && to_up.is_empty() {
+            let got: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.recv_upto(client, mut to_up, 16_384u64)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            match got {
+                Result.Ok(n) => {
+                    if n == 0u64 {
+                        client_closed = true
+                        progressed = true
+                    } else {
+                        progressed = true
+                    }
+                }
+                Result.Err(err) => {
+                    if !is_retryable_io(err) {
+                        client_closed = true
+                        progressed = true
+                    }
+                }
+            }
+        }
+        if raw_relay_finished(
+            client_closed,
+            up_closed,
+            client_shutdown,
+            up_shutdown,
+            to_up.is_empty(),
+            to_client.is_empty(),
+        ) {
+            close_raw_pair(move client, move up, host.clone(), start_ms)
+            break Option.None
+        }
+        if progressed { continue }
+        break Option.Some(LoopConn.RawRelay {
+            client,
+            up,
+            to_up,
+            to_up_at,
+            to_client,
+            to_client_at,
+            client_closed,
+            up_closed,
+            client_shutdown,
+            up_shutdown,
+            host: host.clone(),
+            start_ms,
+        })
+    }
+    outcome
+}
+
+priv fn passthrough_dial_addr(
+    host: str,
+    deny_cidrs: Vec<str>,
+) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let addrs: Vec<str> = resolve_for_check(host) catch {
+        UpstreamError { .. } => return Option.None,
+    }
+    if !addrs_allowed(addrs.clone(), deny_cidrs) {
+        return Option.None
+    }
+    let v4: Option<std.sys.Ipv4Addr> = Option.None
+    let v6: Option<std.sys.Ipv6Addr> = Option.None
+    for i in 0..addrs.len() {
+        match parse_ip_normalized(addrs[i]) {
+            Option.Some(ip) => match ip {
+                .V4(a) => if v4 is Option.None { v4 = Option.Some(a) },
+                .V6(a) => if v6 is Option.None { v6 = Option.Some(a) },
+            },
+            Option.None => {}
+        }
+    }
+    match v4 {
+        Option.Some(ip) => Option.Some(std.sys.SocketAddr.v4(ip, 443u16)),
+        Option.None => match v6 {
+            Option.Some(ip) => Option.Some(std.sys.SocketAddr.v6(ip, 443u16)),
+            Option.None => Option.None,
+        },
+    }
+}
+
+priv fn process_raw_connecting(
+    move client: std.os.Fd,
+    move up: std.os.Fd,
+    move to_up: std.bytes.Bytes,
+    deadline_ms: u64,
+    move host: str,
+    start_ms: u64,
+    ev: LoopEvent,
+) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    if https_now_ms() >= deadline_ms {
+        close_raw_pair(move client, move up, host, start_ms)
+        return Option.None
+    }
+    if ev.from_client || !(ev.writable || ev.end) {
+        return Option.Some(LoopConn.RawConnecting { client, up, to_up, deadline_ms, host, start_ms })
+    }
+    let fin: Result<(), std.sys.IoError> = try {
+        std.sys.Net.connect_finish(up)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err)
+    }
+    match fin {
+        Result.Ok(_) => {
+            let to_client: std.bytes.Bytes = std.bytes.Bytes.new()
+            return drive_raw_relay(
+                move client,
+                move up,
+                move to_up,
+                0u64,
+                move to_client,
+                0u64,
+                false,
+                false,
+                false,
+                false,
+                host,
+                start_ms,
+            )
+        }
+        Result.Err(err) => {
+            if is_retryable_io(err) {
+                return Option.Some(LoopConn.RawConnecting { client, up, to_up, deadline_ms, host, start_ms })
+            }
+            close_raw_pair(move client, move up, host, start_ms)
+            return Option.None
+        }
+    }
+}
+
 priv fn loop_connect_backend(
     move stream: tls.io.Stream,
     internal_port: u16,
@@ -527,13 +871,14 @@ priv fn process_sni(
     move fd: std.os.Fd,
     move rx_in: std.bytes.Bytes,
     deadline_ms: u64,
+    started_ms: u64,
     cfg: Config,
     internal_port: u16,
     ca_der: Vec<u8>,
     ca_key: [u8; 32],
     validity: tls.CertValidity,
     leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
-) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let rx: std.bytes.Bytes = move rx_in
     if https_now_ms() >= deadline_ms {
         std.sys.Net.close_quiet(move fd)
@@ -569,12 +914,62 @@ priv fn process_sni(
     let name: str = match parsed {
         ClientHelloSni.Host { name } => name,
         ClientHelloSni.NeedMore => {
-            return Option.Some(LoopConn.Sni { fd, rx, deadline_ms })
+            return Option.Some(LoopConn.Sni { fd, rx, deadline_ms, started_ms })
         }
         _ => {
             std.sys.Net.close_quiet(move fd)
             return Option.None
         }
+    }
+    match gate_passthrough_rule(cfg.gate, name) {
+        Option.Some(_) => {
+            let addr_opt: Option<std.sys.SocketAddr> = passthrough_dial_addr(name.clone(), cfg.proxy.upstream_deny_cidrs.clone())
+            let Option.Some(addr) = addr_opt else {
+                close_raw_client(move fd, name, started_ms)
+                return Option.None
+            }
+            let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.connect_start(addr)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            match started {
+                Result.Err(_) => {
+                    close_raw_client(move fd, name, started_ms)
+                    return Option.None
+                }
+                Result.Ok(v) => match move v {
+                    std.os.TcpConnectStart.Connected { fd: up } => {
+                        let to_client: std.bytes.Bytes = std.bytes.Bytes.new()
+                        return drive_raw_relay(
+                            move fd,
+                            move up,
+                            move rx,
+                            0u64,
+                            move to_client,
+                            0u64,
+                            false,
+                            false,
+                            false,
+                            false,
+                            name,
+                            started_ms,
+                        )
+                    }
+                    std.os.TcpConnectStart.InProgress { fd: up } => {
+                        return Option.Some(LoopConn.RawConnecting {
+                            client: move fd,
+                            up: move up,
+                            to_up: move rx,
+                            deadline_ms,
+                            host: name,
+                            start_ms: started_ms,
+                        })
+                    }
+                },
+            }
+        }
+        Option.None => {}
     }
     if !https_sni_allowed(cfg.gate, name) {
         std.sys.Net.close_quiet(move fd)
@@ -717,12 +1112,13 @@ priv fn process_loop_conn(
     ca_key: [u8; 32],
     validity: tls.CertValidity,
     leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
-) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     match move c {
-        LoopConn.Sni { fd, rx, deadline_ms } => process_sni(
+        LoopConn.Sni { fd, rx, deadline_ms, started_ms } => process_sni(
             move fd,
             move rx,
             deadline_ms,
+            started_ms,
             cfg,
             internal_port,
             ca_der,
@@ -765,11 +1161,42 @@ priv fn process_loop_conn(
             up_shutdown,
         ),
         LoopConn.Closing { closing } => process_closing(move closing, ev),
+        LoopConn.RawConnecting { client, up, to_up, deadline_ms, host, start_ms } => {
+            process_raw_connecting(move client, move up, move to_up, deadline_ms, move host, start_ms, ev)
+        }
+        LoopConn.RawRelay {
+            client,
+            up,
+            to_up,
+            to_up_at,
+            to_client,
+            to_client_at,
+            client_closed,
+            up_closed,
+            client_shutdown,
+            up_shutdown,
+            host,
+            start_ms,
+        } => drive_raw_relay(
+            move client,
+            move up,
+            move to_up,
+            to_up_at,
+            move to_client,
+            to_client_at,
+            client_closed,
+            up_closed,
+            client_shutdown,
+            up_shutdown,
+            host,
+            start_ms,
+        ),
     }
 }
 
 priv fn adopt_loop_conn(
     move fd: std.os.Fd,
+    max_connections: u64,
     mut conns: Vec<Option<LoopConn>>,
     mut gens: Vec<u32>,
     mut free: Vec<u64>,
@@ -779,8 +1206,15 @@ priv fn adopt_loop_conn(
     mut up_want: Vec<std.sys.Interest>,
     mut timers: std.sys.TimerHeap,
     mut poller: std.sys.Poller,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline_ms: u64 = https_now_ms() + HTTPS_HANDSHAKE_TIMEOUT_MS
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let active: u64 = std.u64.saturating_sub(conns.len_linear(), free.len())
+    if !connection_admitted(active, max_connections) {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let now_ms: u64 = https_now_ms()
+    let deadline_ms: u64 = now_ms + HTTPS_HANDSHAKE_TIMEOUT_MS
+    let started_ms: u64 = now_ms
     let slot_res: Result<u64, std.NotFound> = try {
         Result.Ok(free.pop()?)
     } catch {
@@ -802,7 +1236,7 @@ priv fn adopt_loop_conn(
     let next_gen: u32 = loop_next_gen(gens[slot])
     gens[slot] = next_gen
     let gen: u32 = next_gen
-    let state: LoopConn = LoopConn.Sni { fd: move fd, rx: std.bytes.Bytes.new(), deadline_ms }
+    let state: LoopConn = LoopConn.Sni { fd: move fd, rx: std.bytes.Bytes.new(), deadline_ms, started_ms }
     let old = std.mem.replace<Option<LoopConn>>(mut conns[slot], Option.Some(move state))
     match move old {
         Option.None => {}
@@ -842,7 +1276,7 @@ priv fn adopt_loop_conn(
     client_want[slot] = std.sys.Interest.of(.Readable)
     up_reg[slot] = false
     up_want[slot] = std.sys.Interest.empty()
-    timers.set(slot, Option.Some(std.u64.saturating_mul(deadline_ms, 1_000_000u64)))
+    loop_timer_set_ms(mut timers, slot, Option.Some(deadline_ms))
 }
 
 pub fn https_loop_worker(
@@ -854,7 +1288,7 @@ pub fn https_loop_worker(
     ca_key: [u8; 32],
     validity: tls.CertValidity,
     leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
-) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
     let poller: std.sys.Poller = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => return 1u8,
     }
@@ -891,6 +1325,7 @@ pub fn https_loop_worker(
             match job_ch.try_recv() {
                 Result.Ok(job_fd) => adopt_loop_conn(
                     move job_fd,
+                    cfg.proxy.max_connections_per_worker,
                     mut conns,
                     mut gens,
                     mut free,
@@ -973,6 +1408,7 @@ pub fn https_loop_worker(
                                 move next,
                                 slot,
                                 gen,
+                                cfg.proxy.relay_idle_timeout_ms,
                                 mut poller,
                                 mut client_reg,
                                 mut client_want,

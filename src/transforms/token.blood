@@ -38,6 +38,32 @@ pub fn TokenCache.wipe(mut cache: TokenCache) {
     }
 }
 
+pub fn token_item_still_valid(item: TokenItem, now_ns: u64) -> bool {
+    item.has_token && item.access_token.len() > 0u64 && now_ns < item.expires_at_ns
+}
+
+/// Result after a refresh attempt failed: prefer a still-valid token another caller stored
+/// meanwhile, otherwise keep the still-valid snapshot that triggered the early refresh.
+pub fn token_after_failed_refresh(
+    cached_valid: bool,
+    cached_access: str,
+    relooked: Option<TokenItem>,
+    now_ns: u64,
+) -> Option<str> {
+    match relooked {
+        Option.Some(item) => {
+            if token_item_still_valid(item, now_ns) {
+                return Option.Some(item.access_token.clone())
+            }
+        }
+        Option.None => {}
+    }
+    if cached_valid && cached_access.len() > 0u64 {
+        return Option.Some(cached_access.clone())
+    }
+    Option.None
+}
+
 pub fn TokenCache.lookup(cache: TokenCache, cache_key: str) -> Option<TokenItem> {
     for i in 0..cache.items.len() {
         if cache.items[i].cache_key == cache_key {
@@ -300,7 +326,7 @@ pub fn resolve_put_token_cached(
         |mut c: TokenCache| -> Option<TokenItem> { c.lookup(cache_key.clone()) },
     )
     let cached_valid: bool = match cached {
-        Option.Some(item) => item.has_token && item.access_token.len() > 0u64 && now_ns < item.expires_at_ns,
+        Option.Some(item) => token_item_still_valid(item, now_ns),
         Option.None => false,
     }
     if cached_valid {
@@ -339,14 +365,16 @@ pub fn resolve_put_token_cached(
             Option.Some(out)
         }
         Option.None => {
-            if cached_valid {
-                match cached {
-                    Option.Some(item) => Option.Some(item.access_token.clone()),
-                    Option.None => Option.None,
-                }
-            } else {
-                Option.None
+            let after_ns: u64 = std.sys.Clock.now()
+            let relooked: Option<TokenItem> = std.sync.Mutex.with<TokenCache, Option<TokenItem>>(
+                token_cache,
+                |mut c: TokenCache| -> Option<TokenItem> { c.lookup(cache_key.clone()) },
+            )
+            let cached_access: str = match cached {
+                Option.Some(item) => item.access_token.clone(),
+                Option.None => "",
             }
+            token_after_failed_refresh(cached_valid, cached_access, relooked, after_ns)
         }
     }
 }

@@ -16,6 +16,8 @@ pub struct ProxyConfig {
     pub max_request_body_bytes: u64
     pub upstream_response_header_timeout_ms: u64
     pub upstream_deny_cidrs: Vec<str>
+    pub relay_idle_timeout_ms: u64 = DEFAULT_RELAY_IDLE_TIMEOUT_MS
+    pub max_connections_per_worker: u64 = DEFAULT_MAX_CONNECTIONS_PER_WORKER
 }
 
 @derive(std.Eq)
@@ -202,9 +204,11 @@ pub struct AuthEntry {
 @derive(std.Eq)
 pub enum GateAction {
     Allow,
-    /// Reserved: the TOML parser currently accepts only allow/stub rules.
+    /// Reserved: the TOML parser currently accepts only allow/stub/passthrough rules.
     Deny { reason: str },
     Stub { status: u16, content_type: str, body: str },
+    /// Raw SNI relay to the real host, matched by host only before HTTP exists.
+    Passthrough,
 }
 
 pub struct GateRule {
@@ -774,7 +778,20 @@ priv fn parse_gate_rule(v: toml.Value, ctx: str) -> GateRule fails { ConfigError
             action: GateAction.Stub { status, content_type, body },
         }
     }
-    fail cfg_fail("$ctx.action: expected allow or stub")
+    if action_text == "passthrough" {
+        match v.get("stub") {
+            Option.Some(_) => fail cfg_fail("$ctx.stub: not allowed with action passthrough"),
+            Option.None => {}
+        }
+        for key in ["methods", "paths", "path_regex", "access_key_ids"] {
+            match v.get(key) {
+                Option.Some(_) => fail cfg_fail("$ctx.${key}: not allowed with action passthrough"),
+                Option.None => {}
+            }
+        }
+        return GateRule { matcher, action: GateAction.Passthrough }
+    }
+    fail cfg_fail("$ctx.action: expected allow, stub or passthrough")
 }
 
 priv fn parse_gate(v: toml.Value) -> GateConfig fails { ConfigError } {
@@ -797,13 +814,15 @@ priv fn parse_gate(v: toml.Value) -> GateConfig fails { ConfigError } {
 }
 
 priv fn parse_proxy(v: toml.Value) -> ProxyConfig fails { ConfigError } {
-    check_keys(v, "proxy", ["http_listen", "https_listen", "max_request_body_bytes", "upstream_response_header_timeout_ms", "upstream_deny_cidrs"])?
+    check_keys(v, "proxy", ["http_listen", "https_listen", "max_request_body_bytes", "upstream_response_header_timeout_ms", "upstream_deny_cidrs", "relay_idle_timeout_ms", "max_connections_per_worker"])?
     ProxyConfig {
         http_listen: req_str(v, "http_listen", "proxy")?,
         https_listen: req_str(v, "https_listen", "proxy")?,
         max_request_body_bytes: opt_u64(v, "max_request_body_bytes", 104_857_600u64, "proxy")?,
         upstream_response_header_timeout_ms: opt_u64(v, "upstream_response_header_timeout_ms", 600_000u64, "proxy")?,
         upstream_deny_cidrs: opt_str_vec(v, "upstream_deny_cidrs", "proxy")?,
+        relay_idle_timeout_ms: opt_u64(v, "relay_idle_timeout_ms", DEFAULT_RELAY_IDLE_TIMEOUT_MS, "proxy")?,
+        max_connections_per_worker: opt_u64(v, "max_connections_per_worker", DEFAULT_MAX_CONNECTIONS_PER_WORKER, "proxy")?,
     }
 }
 
@@ -993,6 +1012,9 @@ pub fn validate_config(cfg: Config) fails { ConfigError } {
     if cfg.proxy.upstream_response_header_timeout_ms == 0u64 {
         fail cfg_fail("proxy.upstream_response_header_timeout_ms: must be > 0")
     }
+    if cfg.proxy.max_connections_per_worker == 0u64 {
+        fail cfg_fail("proxy.max_connections_per_worker: must be > 0")
+    }
     if cfg.proxy.upstream_deny_cidrs.len() == 0u64 {
         fail cfg_fail("proxy.upstream_deny_cidrs: must not be empty")
     }
@@ -1015,6 +1037,20 @@ pub fn validate_config(cfg: Config) fails { ConfigError } {
     }
     if !in_fixed(["debug", "info", "warn", "error"], cfg.log.level) {
         fail cfg_fail("log.level: invalid level '${cfg.log.level}'")
+    }
+    for i in 0..cfg.gate.rules.len() {
+        let rule: GateRule = cfg.gate.rules[i]
+        match rule.action {
+            .Passthrough => {
+                if rule.matcher.methods.len() != 0u64
+                    || rule.matcher.paths.len() != 0u64
+                    || rule.matcher.path_regex.len() != 0u64
+                    || rule.matcher.access_key_ids.len() != 0u64 {
+                    fail cfg_fail("gate.rule[${i}]: passthrough matches host only")
+                }
+            }
+            _ => {}
+        }
     }
     for i in 0..cfg.auths.len() {
         let a: AuthEntry = cfg.auths[i]

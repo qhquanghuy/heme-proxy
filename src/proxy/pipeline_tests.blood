@@ -40,6 +40,46 @@ test "matching gate rule continues and records the rule index" {
     assert trace.records[0].annotations[0].value == "0"
 }
 
+test "passthrough host matching ignores warn mode and allow order" {
+    let matcher: Match = compile_match("*.raw.test", Vec.new(), Vec.new(), Vec.new(), false, Vec.new())?
+    let pass: GateRule = GateRule { matcher, action: GateAction.Passthrough }
+    let allow: GateRule = gate_rule("*", Vec.new(), Vec.new(), false)?
+    let rules: Vec<GateRule> = [allow.clone(), pass.clone()]
+    let cfg: GateConfig = gate_config(false, false, rules)
+    assert gate_passthrough_rule(cfg, "api.raw.test") is Option.Some { value: 1u64 }
+    assert gate_passthrough_rule(cfg, "raw.test") is Option.Some { value: 1u64 }
+    assert gate_passthrough_rule(cfg, "other.test") is Option.None
+    let warn_cfg: GateConfig = gate_config(true, true, cfg.rules)
+    assert gate_passthrough_rule(warn_cfg, "api.raw.test") is Option.Some { value: 1u64 }
+
+    let pass_first: GateConfig = gate_config(false, false, [pass, allow])
+    let req: Req = Req.simple("api.raw.test", "GET", "/x", false)
+    let trace: AuditTrace = AuditTrace.empty()
+    let (_, outcome): (Req, Outcome) = preflight_request(pass_first, move req, mut trace)
+    assert outcome is Outcome.Reject { status: 403u16, reason: "gate" }
+    assert trace.records[0].action == "reject"
+    assert trace.records[0].annotations[0].value == "passthrough_requires_tls"
+}
+
+test "passthrough matcher laws over host patterns" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let hosts: [str] = ["a.raw.test", "raw.test", "b.raw.test", "x.test"]
+    let p0: GateRule = GateRule {
+        matcher: compile_match("*.raw.test", Vec.new(), Vec.new(), Vec.new(), false, Vec.new())?,
+        action: GateAction.Passthrough,
+    }
+    let p1: GateRule = GateRule {
+        matcher: compile_match("x.test", Vec.new(), Vec.new(), Vec.new(), false, Vec.new())?,
+        action: GateAction.Passthrough,
+    }
+    let allow: GateRule = gate_rule("*", Vec.new(), Vec.new(), false)?
+    let cfg: GateConfig = gate_config(rng.below(2u64) == 0u64, false, [allow, p0, p1])
+    for h in hosts {
+        let want: bool = h == "a.raw.test" || h == "raw.test" || h == "b.raw.test" || h == "x.test"
+        assert (gate_passthrough_rule(cfg, h) is Option.Some) == want
+    }
+}
+
 test "first matching gate rule wins" {
     let rules: Vec<GateRule> = [
         gate_rule("*.example.com", Vec.new(), Vec.new(), false)?,

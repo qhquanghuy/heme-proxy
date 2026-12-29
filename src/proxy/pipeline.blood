@@ -78,6 +78,22 @@ pub service Transform {
     fn apply(mut req: Req, mut trace: AuditTrace) -> Outcome;
 }
 
+/// First passthrough gate rule whose host matches `host`, evaluated before HTTP exists.
+/// Passthrough rules are host-only by config validation, so warn/enforce does not change them.
+pub fn gate_passthrough_rule(cfg: GateConfig, host: str) -> Option<u64> {
+    for i in 0..cfg.rules.len() {
+        match cfg.rules[i].action {
+            .Passthrough => {
+                if cfg.rules[i].matcher.host.matches(host) {
+                    return Option.Some(i)
+                }
+            }
+            _ => {}
+        }
+    }
+    Option.None
+}
+
 /// First matching gate rule allows or stubs; default-deny rejects or warns when configured.
 pub fn gate_transform(
     cfg: GateConfig,
@@ -120,6 +136,13 @@ pub fn gate_transform(
                         content_type: content_type.clone(),
                         body: body.clone(),
                     }
+                }
+                .Passthrough => {
+                    let annotations: Vec<Annotation> = [
+                        Annotation { key: "reason", value: "passthrough_requires_tls" },
+                    ]
+                    trace.record("allowlist", "reject", move annotations)
+                    Outcome.Reject { status: 403u16, reason: "gate" }
                 }
             }
         }

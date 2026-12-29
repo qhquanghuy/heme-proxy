@@ -75,6 +75,24 @@ test "stub bodies never appear in audit lines" (seed: u64) {
     }
 }
 
+test "passthrough connection audit carries host action and duration" {
+    let line: str = format_passthrough_entry("raw.example.com", 321u64)
+    let parsed: AuditEntry = std.json.decode<AuditEntry>(line)?
+    assert parsed.host == "raw.example.com"
+    assert parsed.action == "passthrough"
+    assert parsed.duration_ms == 321u64
+    assert parsed.method == ""
+    assert parsed.path == ""
+    assert parsed.status_code == 0u16
+    assert parsed.request_transforms.len() == 0u64
+    provide { std.sys.Stdio.Capture } {
+        assert write_passthrough_entry("raw.example.com", 9u64)
+        let text: str = std.bytes.to_str(std.sys.Stdio.Capture.stdout_bytes().view_of())?
+        assert std.text.contains(text, "\"action\":\"passthrough\"")
+        assert std.text.ends_with(text, "\n")
+    }
+}
+
 test "write_entry appends one newline-terminated JSON line to stdout" {
     provide { std.sys.Stdio.Capture } {
         let trace: AuditTrace = AuditTrace.empty()

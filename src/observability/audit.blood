@@ -67,6 +67,33 @@ pub fn format_entry(
     std.json.encode<AuditEntry>(entry)
 }
 
+/// Pure JSON-line formatter for one raw SNI passthrough connection.
+pub fn format_passthrough_entry(host: str, duration_ms: u64) -> str {
+    let entry: AuditEntry = AuditEntry {
+        host: host.clone(),
+        method: "",
+        path: "",
+        action: "passthrough",
+        status_code: 0u16,
+        duration_ms,
+        request_transforms: Vec.new(),
+        rejected_by: "",
+    }
+    std.json.encode<AuditEntry>(entry)
+}
+
+/// Edge writer for a closed passthrough connection (host, action, duration only).
+pub fn write_passthrough_entry(host: str, duration_ms: u64) -> bool needs { std.sys.Stdio } {
+    let line: str = format_passthrough_entry(host, duration_ms)
+    let bytes: Vec<u8> = std.bytes.of_str("$line\n")
+    try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 /// Edge writer: appends one JSON line to stdout; returns false if stdout failed.
 pub fn write_entry(
     host: str,

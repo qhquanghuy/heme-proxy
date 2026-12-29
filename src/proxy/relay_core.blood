@@ -1,0 +1,50 @@
+namespace heme_proxy;
+
+/// Core defaults for relay lifetime and per-worker admission.
+pub const DEFAULT_RELAY_IDLE_TIMEOUT_MS: u64 = 300_000u64;
+pub const DEFAULT_MAX_CONNECTIONS_PER_WORKER: u64 = 1024u64;
+
+/// Absolute idle deadline in milliseconds, or `None` when idle expiry is disabled.
+pub fn relay_idle_due_ms(now_ms: u64, idle_timeout_ms: u64) -> Option<u64> {
+    if idle_timeout_ms == 0u64 {
+        Option.None
+    } else {
+        Option.Some(std.u64.saturating_add(now_ms, idle_timeout_ms))
+    }
+}
+
+/// Whether a worker may adopt another connection under its active-connection cap.
+pub fn connection_admitted(active: u64, max_connections: u64) -> bool {
+    active < max_connections
+}
+
+/// Half-close law for the client-to-upstream direction of a raw relay.
+pub fn raw_should_shutdown_up(client_closed: bool, to_up_empty: bool, up_shutdown: bool) -> bool {
+    client_closed && to_up_empty && !up_shutdown
+}
+
+/// Half-close law for the upstream-to-client direction of a raw relay.
+pub fn raw_should_shutdown_client(up_closed: bool, to_client_empty: bool, client_shutdown: bool) -> bool {
+    up_closed && to_client_empty && !client_shutdown
+}
+
+/// A raw relay is finished only after both EOFs, both write shutdowns and drained buffers.
+pub fn raw_relay_finished(
+    client_closed: bool,
+    up_closed: bool,
+    client_shutdown: bool,
+    up_shutdown: bool,
+    to_up_empty: bool,
+    to_client_empty: bool,
+) -> bool {
+    client_closed && up_closed && client_shutdown && up_shutdown && to_up_empty && to_client_empty
+}
+
+/// Keeps the previously registered interest when a `modify_fd` call fails, so a later event retries.
+pub fn interest_after_modify(
+    previous: std.sys.Interest,
+    next: std.sys.Interest,
+    modified: bool,
+) -> std.sys.Interest {
+    if modified { next } else { previous }
+}

@@ -1,0 +1,73 @@
+namespace heme_proxy;
+
+test "relay idle timer expires and resets on activity" {
+    let timers: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    let off: Option<u64> = relay_idle_due_ms(1_000u64, 0u64)
+    assert off is Option.None
+    let due: Option<u64> = relay_idle_due_ms(1_000u64, 300u64)
+    assert due is Option.Some { value: 1_300u64 }
+
+    timers.set(0u64, relay_idle_due_ms(1_000u64, 300u64))
+    assert timers.pop_due(1_299u64) is Option.None
+    assert timers.pop_due(1_300u64) is Option.Some { value: 0u64 }
+
+    timers.set(1u64, relay_idle_due_ms(1_000u64, 300u64))
+    timers.set(1u64, relay_idle_due_ms(1_200u64, 300u64))
+    assert timers.pop_due(1_499u64) is Option.None
+    assert timers.pop_due(1_500u64) is Option.Some { value: 1u64 }
+}
+
+test "connection cap rejects at the limit and below admits" {
+    assert connection_admitted(0u64, 1u64)
+    assert connection_admitted(1023u64, 1024u64)
+    assert !connection_admitted(1024u64, 1024u64)
+    assert !connection_admitted(1025u64, 1024u64)
+    assert !connection_admitted(0u64, 0u64)
+}
+
+test "raw relay half-close laws cover both directions" {
+    // Client EOF shuts the upstream write side only after queued client bytes drain.
+    assert !raw_should_shutdown_up(false, true, false)
+    assert !raw_should_shutdown_up(true, false, false)
+    assert raw_should_shutdown_up(true, true, false)
+    assert !raw_should_shutdown_up(true, true, true)
+
+    // Upstream EOF shuts the client write side only after queued response bytes drain.
+    assert !raw_should_shutdown_client(false, true, false)
+    assert !raw_should_shutdown_client(true, false, false)
+    assert raw_should_shutdown_client(true, true, false)
+    assert !raw_should_shutdown_client(true, true, true)
+
+    // One half-close is never completion: the other direction keeps flowing.
+    assert !raw_relay_finished(true, false, false, true, true, true)
+    assert !raw_relay_finished(false, true, true, false, true, true)
+    assert !raw_relay_finished(true, true, false, true, true, true)
+    assert !raw_relay_finished(true, true, true, true, false, true)
+    assert !raw_relay_finished(true, true, true, true, true, false)
+    assert raw_relay_finished(true, true, true, true, true, true)
+}
+
+test "raw relay half-close laws over random states" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    for _ in 0..32 {
+        let cc: bool = rng.below(2u64) == 0u64
+        let uc: bool = rng.below(2u64) == 0u64
+        let cs: bool = rng.below(2u64) == 0u64
+        let us: bool = rng.below(2u64) == 0u64
+        let eu: bool = rng.below(2u64) == 0u64
+        let ed: bool = rng.below(2u64) == 0u64
+        assert raw_should_shutdown_up(cc, eu, us) == (cc && eu && !us)
+        assert raw_should_shutdown_client(uc, ed, cs) == (uc && ed && !cs)
+        assert raw_relay_finished(cc, uc, cs, us, eu, ed) == (cc && uc && cs && us && eu && ed)
+    }
+}
+
+test "interest cache keeps the old value when modify fails" {
+    let prev: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let next: std.sys.Interest = std.sys.Interest.of(.Writable)
+    assert interest_after_modify(prev, next, false) == prev
+    assert interest_after_modify(prev, next, true) == next
+    let empty: std.sys.Interest = std.sys.Interest.empty()
+    assert interest_after_modify(prev, empty, false) == prev
+    assert interest_after_modify(prev, empty, true) == empty
+}

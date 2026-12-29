@@ -293,6 +293,31 @@ test "expired token is never forwarded; still-valid last good is kept on refresh
     }
 }
 
+test "failed token refresh re-looks up a token stored meanwhile" {
+    let now_ns: u64 = 1_000_000u64
+    let fresh: TokenItem = TokenItem {
+        cache_key: "entry",
+        has_token: true,
+        access_token: "tok-race",
+        refresh_token: "rt",
+        expires_at_ns: now_ns + 1_000u64,
+    }
+    assert token_item_still_valid(fresh, now_ns)
+    assert token_after_failed_refresh(false, "", Option.Some(fresh.clone()), now_ns) is Option.Some { value: "tok-race" }
+    let expired: TokenItem = TokenItem {
+        cache_key: "entry",
+        has_token: true,
+        access_token: "tok-old",
+        refresh_token: "",
+        expires_at_ns: now_ns,
+    }
+    assert !token_item_still_valid(expired, now_ns)
+    assert token_after_failed_refresh(false, "", Option.Some(expired.clone()), now_ns) is Option.None
+    assert token_after_failed_refresh(true, "tok-prev", Option.None, now_ns) is Option.Some { value: "tok-prev" }
+    assert token_after_failed_refresh(true, "tok-prev", Option.Some(fresh), now_ns) is Option.Some { value: "tok-race" }
+    assert token_after_failed_refresh(false, "", Option.None, now_ns) is Option.None
+}
+
 test "token cache wipes access and refresh tokens" {
     let cache: TokenCache = TokenCache.new()
     cache.store("k", FetchedToken {

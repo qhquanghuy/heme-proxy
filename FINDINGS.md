@@ -271,3 +271,25 @@
 - Note: Blood 0.0.26 `PoolTasks` is OS-thread backed, so the event-loop workers are
   still OS threads, but each thread now serves many TLS connections instead of one;
   pkg/http already prefers io_uring on Linux where supported.
+
+## R7 — SNI passthrough + hardening
+
+- `GateAction.Passthrough` / TOML `action = "passthrough"` is host-only: config rejects
+  `methods`, `paths`, `path_regex`, `access_key_ids`, and `stub` on it. HTTPS SNI handling
+  checks passthrough rules first (independent of warn/enforce), then falls back to the
+  existing MITM allow check.
+- Passthrough uses new `RawConnecting`/`RawRelay` states over plain client/upstream fds
+  (reusing 16 KiB relay buffers and half-close propagation), no leaf mint or TLS
+  termination. Upstream dial reuses `resolve_for_check` + `addrs_allowed` and connects to
+  the selected resolved IP on port 443. Closing a raw connection writes one connection
+  audit line with host, `action: "passthrough"`, and duration.
+- `ProxyConfig` gains core defaults `relay_idle_timeout_ms = 300000` (0 off) and
+  `max_connections_per_worker = 1024`. Relay and RawRelay idle deadlines use the worker
+  TimerHeap and reset on poll activity; admission rejects/close fds at the worker cap.
+- Poll interest cache updates `wants[slot]` only after successful `modify_fd`.
+  Failed token refresh re-looks up the token cache under mutex and returns a still-valid
+  token stored by another request instead of `None`.
+- Pure laws live in `src/proxy/relay_core.blood` with tests (idle due/reset, cap, both
+  raw half-close directions, interest cache). Local check script proves passthrough with
+  an upstream cert outside the heme CA, MITM rejection, audit, and idle close; it uses a
+  private user+net namespace when non-root cannot bind real port 443.
