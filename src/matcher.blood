@@ -22,6 +22,8 @@ pub struct CRegex {
 }
 
 /// Compiled match: cheap checks first at request time.
+/// `paths` and `path_regex` are ANDed across lists (OR within each list). Regex uses
+/// pkg/regex `is_match` search semantics, so anchor with `^...$` for exact path matches.
 pub struct Match {
     pub host: HostPat
     pub methods: Vec<str>

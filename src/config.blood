@@ -202,6 +202,7 @@ pub struct AuthEntry {
 @derive(std.Eq)
 pub enum GateAction {
     Allow,
+    /// Reserved: the TOML parser currently accepts only allow/stub rules.
     Deny { reason: str },
     Stub { status: u16, content_type: str, body: str },
 }
@@ -826,7 +827,8 @@ priv fn parse_log(v: toml.Value) -> LogConfig fails { ConfigError } {
     LogConfig { level: opt_str(v, "level", "info") }
 }
 
-pub fn parse_config(text: str) -> Config fails { ConfigError } {
+/// Syntax-only parse: no cross-section validation. Used by parse-level tests and load_config.
+pub fn parse_config_unchecked(text: str) -> Config fails { ConfigError } {
     let root: toml.Value = try {
         toml.parse(text)?
     } catch {
@@ -849,7 +851,11 @@ pub fn parse_config(text: str) -> Config fails { ConfigError } {
     for i in 0..auth_raw.len() {
         auths.push(parse_auth(auth_raw[i], "auth[${i}]")?)
     }
-    let cfg: Config = Config { proxy, tls: tls_cfg, metrics, log, gate, auths }
+    Config { proxy, tls: tls_cfg, metrics, log, gate, auths }
+}
+
+pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    let cfg: Config = parse_config_unchecked(text)?
     validate_config(cfg)?
     cfg
 }
@@ -935,8 +941,13 @@ priv fn validate_value(value: Value, ctx: str) fails { ConfigError } {
 
 priv fn validate_attach(attach: Attach, ctx: str) fails { ConfigError } {
     match attach {
-        .Put { put } => validate_value(put.value, "$ctx.put.source")?,
-        .Hmac { hmac: _ } => {}
+        .Put { put } => {
+            validate_value(put.value, "$ctx.put.source")?
+            fail cfg_fail("$ctx.put: not implemented until R2")
+        }
+        .Hmac { hmac: _ } => {
+            fail cfg_fail("$ctx.hmac: not implemented until R5")
+        }
         .AwsSigV4 { creds } => match creds {
             .Sso { config } => {
                 if config.cache_dir.len() == 0u64 || config.start_url.len() == 0u64 || config.reg.len() == 0u64 || config.account_id.len() == 0u64 || config.role_name.len() == 0u64 || config.session_name.len() == 0u64 {
@@ -1005,14 +1016,19 @@ pub fn validate_config(cfg: Config) fails { ConfigError } {
                 fail cfg_fail("auth[${i}].name: duplicate name '${a.name}'")
             }
         }
-        validate_attach(a.attach, "auth[${i}]")?
         if attach_is_signing(a.attach) {
             for j in i + 1u64..cfg.auths.len() {
-                if attach_is_value(cfg.auths[j].attach) && matches_overlap(a.matcher, cfg.auths[j].matcher) {
+                let b: AuthEntry = cfg.auths[j]
+                if !matches_overlap(a.matcher, b.matcher) { continue }
+                if attach_is_signing(b.attach) {
+                    fail cfg_fail("auth[${i}]: overlapping signing entries auth[${j}] are not allowed")
+                }
+                if attach_is_value(b.attach) {
                     fail cfg_fail("auth[${i}]: signing attach ordered before overlapping value entry auth[${j}]")
                 }
             }
         }
+        validate_attach(a.attach, "auth[${i}]")?
     }
 }
 

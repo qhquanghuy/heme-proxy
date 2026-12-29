@@ -192,9 +192,11 @@
 - `Match` compiles host patterns, literal-vs-glob paths, pkg/regex matchers (once at load),
   and `access_key_ids`; request eval checks tls, host, method, key id, glob, regex.
   Unsigned requests only match entries with empty `access_key_ids`.
-- `put` and `hmac` parse and validate their schema but are no-ops until R2/R5; `aws_sigv4`
-  Sso source and signer are ported from the old implementation. GCP/secret runtime code
-  from P1/P2 was removed with the old sections (R2/R4 re-add them under `[[auth]]`).
+- `put` and `hmac` parse and validate their schema but `validate_config` rejects them as
+  not implemented until R2/R5 (fail-closed); `aws_sigv4` Sso source and signer are ported
+  from the old implementation. Validation also rejects two overlapping signing attaches.
+  GCP/secret runtime code from P1/P2 was removed with the old sections (R2/R4 re-add them
+  under `[[auth]]`).
 - Encoding choices for fields not shown in the full example: top-level literal source is
   `{ type = "literal", text = "..." }`; secret sub-values are a string or `{ file, ttl? }`
   (default ttl 1m); `file` sources default ttl to 1m when omitted; HMAC key encoding
