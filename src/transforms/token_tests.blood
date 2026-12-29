@@ -1,0 +1,309 @@
+namespace heme_proxy;
+
+priv fn t_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for x in xs { out.push(x.clone()) }
+    out
+}
+
+priv fn t_client_creds(
+    endpoint: str,
+    client_id: SecretRef,
+    client_secret: SecretRef,
+    scopes: Vec<str>,
+) -> Value {
+    Value.OAuth2 {
+        grant: OAuth2Grant.ClientCredentials,
+        token_endpoint: endpoint.clone(),
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        refresh_token: Option.None,
+        scopes: scopes.clone(),
+    }
+}
+
+priv fn t_refresh_grant(
+    endpoint: str,
+    client_id: SecretRef,
+    client_secret: SecretRef,
+    refresh_token: SecretRef,
+    scopes: Vec<str>,
+) -> Value {
+    Value.OAuth2 {
+        grant: OAuth2Grant.RefreshToken,
+        token_endpoint: endpoint.clone(),
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        refresh_token: Option.Some { value: refresh_token.clone() },
+        scopes: scopes.clone(),
+    }
+}
+
+priv fn wipe_caches(
+    move tokens: std.sync.Mutex<TokenCache>,
+    move puts: std.sync.Mutex<PutCache>,
+) {
+    let tc: TokenCache = std.sync.Mutex.into_inner<TokenCache>(move tokens)
+    tc.wipe()
+    let pc: PutCache = std.sync.Mutex.into_inner<PutCache>(move puts)
+    pc.wipe()
+}
+
+priv fn t_adc(kind: str, refresh: str, token_uri: str) -> str {
+    let uri: str = if token_uri.len() > 0u64 {
+        ",\"token_uri\":\"${token_uri}\""
+    } else {
+        ""
+    }
+    "{\"type\":\"${kind}\",\"client_id\":\"cid\",\"client_secret\":\"csecret\",\"refresh_token\":\"${refresh}\"${uri}}"
+}
+
+test "token form body encodes values and joins scopes" {
+    let form: str = build_token_form(
+        "refresh_token",
+        "id+1",
+        "s e/c",
+        "r&t",
+        t_vec(["scope one", "scope/two"]),
+    )
+    assert form == "grant_type=refresh_token&client_id=id%2B1&client_secret=s+e%2Fc&refresh_token=r%26t&scope=scope+one+scope%2Ftwo"
+    let form2: str = build_token_form("client_credentials", "cid", "sec", "", Vec.new())
+    assert form2 == "grant_type=client_credentials&client_id=cid&client_secret=sec"
+}
+
+test "oauth2 client_credentials posts form and caches until early refresh" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.write("/secret", std.bytes.of_str("sec ret"))?
+        http.ClientStubCtrl.on_post(
+            "/token",
+            200u16,
+            "{\"access_token\":\"tok-1\",\"expires_in\":3600,\"token_type\":\"Bearer\"}",
+        )
+        let tokens: std.sync.Mutex<TokenCache> = std.sync.Mutex.new<TokenCache>(TokenCache.new())
+        let puts: std.sync.Mutex<PutCache> = std.sync.Mutex.new<PutCache>(PutCache.new())
+        let value: Value = t_client_creds(
+            "https://oauth2.example/token",
+            SecretRef.Literal { text: "cid+1" },
+            SecretRef.File { path: "/secret", ttl_ms: 86_400_000u64 },
+            t_vec(["scope a", "scope/b"]),
+        )
+        let first: Option<str> = resolve_put_token_cached(tokens, puts, "entry", value.clone())
+        assert first is Option.Some { value: "tok-1" }
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let seen: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert seen[0].method == http.Method.Post
+        assert seen[0].url == "https://oauth2.example/token"
+        assert seen[0].headers.get("Content-Type") == Option.Some { value: "application/x-www-form-urlencoded" }
+        assert seen[0].body == http.ClientBody.Text {
+            data: "grant_type=client_credentials&client_id=cid%2B1&client_secret=sec+ret&scope=scope+a+scope%2Fb",
+        }
+        let second: Option<str> = resolve_put_token_cached(tokens, puts, "entry", value.clone())
+        assert second is Option.Some { value: "tok-1" }
+        assert http.ClientStubCtrl.request_count() == 1u64
+        std.sys.Clock.Test.advance(std.time.nanos(3_400_000_000_000u64))
+        let third: Option<str> = resolve_put_token_cached(tokens, puts, "entry", value.clone())
+        assert third is Option.Some { value: "tok-1" }
+        assert http.ClientStubCtrl.request_count() == 1u64
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post(
+            "/token",
+            200u16,
+            "{\"access_token\":\"tok-2\",\"expires_in\":3600,\"token_type\":\"Bearer\"}",
+        )
+        std.sys.Clock.Test.advance(std.time.nanos(200_000_000_000u64))
+        let fourth: Option<str> = resolve_put_token_cached(tokens, puts, "entry", value.clone())
+        assert fourth is Option.Some { value: "tok-2" }
+        assert http.ClientStubCtrl.request_count() == 2u64
+        wipe_caches(move tokens, move puts)
+    }
+}
+
+test "oauth2 refresh_token rotates in memory and never writes the file" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.write("/refresh", std.bytes.of_str("ref-1"))?
+        http.ClientStubCtrl.on_post(
+            "/token",
+            200u16,
+            "{\"access_token\":\"tok-1\",\"expires_in\":120,\"refresh_token\":\"ref-2\"}",
+        )
+        let tokens: std.sync.Mutex<TokenCache> = std.sync.Mutex.new<TokenCache>(TokenCache.new())
+        let puts: std.sync.Mutex<PutCache> = std.sync.Mutex.new<PutCache>(PutCache.new())
+        let value: Value = t_refresh_grant(
+            "https://oauth2.example/token",
+            SecretRef.Literal { text: "cid" },
+            SecretRef.Literal { text: "sec" },
+            SecretRef.File { path: "/refresh", ttl_ms: 86_400_000u64 },
+            Vec.new(),
+        )
+        assert resolve_put_token_cached(tokens, puts, "entry", value.clone()) is Option.Some { value: "tok-1" }
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let seen1: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert seen1[0].body == http.ClientBody.Text {
+            data: "grant_type=refresh_token&client_id=cid&client_secret=sec&refresh_token=ref-1",
+        }
+        assert read_text_opt("/refresh") == Option.Some { value: "ref-1" }
+
+        std.sys.Clock.Test.advance(std.time.nanos(61_000_000_000u64))
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post(
+            "/token",
+            200u16,
+            "{\"access_token\":\"tok-2\",\"expires_in\":120,\"refresh_token\":\"ref-3\"}",
+        )
+        assert resolve_put_token_cached(tokens, puts, "entry", value.clone()) is Option.Some { value: "tok-2" }
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let seen2: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert seen2[1].body == http.ClientBody.Text {
+            data: "grant_type=refresh_token&client_id=cid&client_secret=sec&refresh_token=ref-2",
+        }
+        assert read_text_opt("/refresh") == Option.Some { value: "ref-1" }
+
+        std.sys.Clock.Test.advance(std.time.nanos(61_000_000_000u64))
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post(
+            "/token",
+            200u16,
+            "{\"access_token\":\"tok-3\",\"expires_in\":120}",
+        )
+        assert resolve_put_token_cached(tokens, puts, "entry", value.clone()) is Option.Some { value: "tok-3" }
+        assert http.ClientStubCtrl.request_count() == 3u64
+        let seen3: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert seen3[2].body == http.ClientBody.Text {
+            data: "grant_type=refresh_token&client_id=cid&client_secret=sec&refresh_token=ref-3",
+        }
+        assert read_text_opt("/refresh") == Option.Some { value: "ref-1" }
+        wipe_caches(move tokens, move puts)
+    }
+}
+
+test "gcp adc refresh uses token_uri (or default) and caches" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.write("/adc.json", std.bytes.of_str(t_adc("authorized_user", "ref-1", "https://localhost:9443/token")))?
+        std.sys.Fs.write("/adc-default.json", std.bytes.of_str(t_adc("authorized_user", "ref-1", "")))?
+        http.ClientStubCtrl.on_post(
+            "/token",
+            200u16,
+            "{\"access_token\":\"gcp-1\",\"expires_in\":3600,\"token_type\":\"Bearer\"}",
+        )
+        let tokens: std.sync.Mutex<TokenCache> = std.sync.Mutex.new<TokenCache>(TokenCache.new())
+        let puts: std.sync.Mutex<PutCache> = std.sync.Mutex.new<PutCache>(PutCache.new())
+        let value: Value = Value.Gcp {
+            variant: GcpVariant.Adc,
+            adc_path: "/adc.json",
+            scopes: t_vec(["scope/a"]),
+        }
+        assert resolve_put_token_cached(tokens, puts, "gcp", value.clone()) is Option.Some { value: "gcp-1" }
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let seen: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert seen[0].url == "https://localhost:9443/token"
+        assert seen[0].body == http.ClientBody.Text {
+            data: "grant_type=refresh_token&client_id=cid&client_secret=csecret&refresh_token=ref-1&scope=scope%2Fa",
+        }
+        assert resolve_put_token_cached(tokens, puts, "gcp", value.clone()) is Option.Some { value: "gcp-1" }
+        assert http.ClientStubCtrl.request_count() == 1u64
+        std.sys.Clock.Test.advance(std.time.nanos(3_540_000_000_000u64))
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/token", 200u16, "{\"access_token\":\"gcp-2\",\"expires_in\":3600}")
+        assert resolve_put_token_cached(tokens, puts, "gcp", value.clone()) is Option.Some { value: "gcp-2" }
+        assert http.ClientStubCtrl.request_count() == 2u64
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/token", 200u16, "{\"access_token\":\"gcp-default\",\"expires_in\":3600}")
+        let value2: Value = Value.Gcp {
+            variant: GcpVariant.Adc,
+            adc_path: "/adc-default.json",
+            scopes: Vec.new(),
+        }
+        assert resolve_put_token_cached(tokens, puts, "gcp2", value2.clone()) is Option.Some { value: "gcp-default" }
+        let seen2: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert seen2[2].url == GCP_DEFAULT_TOKEN_URL
+        assert seen2[2].body == http.ClientBody.Text {
+            data: "grant_type=refresh_token&client_id=cid&client_secret=csecret&refresh_token=ref-1",
+        }
+        wipe_caches(move tokens, move puts)
+    }
+}
+
+test "gcp adc failures fail closed" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.write("/bad.json", std.bytes.of_str("not json"))?
+        std.sys.Fs.write("/wrong.json", std.bytes.of_str(t_adc("service_account", "r", "")))?
+        std.sys.Fs.write("/http.json", std.bytes.of_str(t_adc("authorized_user", "r", "http://insecure/token")))?
+        std.sys.Fs.write("/adc.json", std.bytes.of_str(t_adc("authorized_user", "r", "")))?
+        let tokens: std.sync.Mutex<TokenCache> = std.sync.Mutex.new<TokenCache>(TokenCache.new())
+        let puts: std.sync.Mutex<PutCache> = std.sync.Mutex.new<PutCache>(PutCache.new())
+        let missing: Value = Value.Gcp {
+            variant: GcpVariant.Adc,
+            adc_path: "/missing.json",
+            scopes: t_vec(["s"]),
+        }
+        assert resolve_put_token_cached(tokens, puts, "missing", missing) is Option.None
+
+        let bad: Value = Value.Gcp { variant: GcpVariant.Adc, adc_path: "/bad.json", scopes: t_vec(["s"]) }
+        assert resolve_put_token_cached(tokens, puts, "bad", bad) is Option.None
+
+        let wrong: Value = Value.Gcp { variant: GcpVariant.Adc, adc_path: "/wrong.json", scopes: t_vec(["s"]) }
+        assert resolve_put_token_cached(tokens, puts, "wrong", wrong) is Option.None
+
+        let http_adc: Value = Value.Gcp { variant: GcpVariant.Adc, adc_path: "/http.json", scopes: t_vec(["s"]) }
+        assert resolve_put_token_cached(tokens, puts, "http", http_adc) is Option.None
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        let ok: Value = Value.Gcp { variant: GcpVariant.Adc, adc_path: "/adc.json", scopes: t_vec(["s"]) }
+        http.ClientStubCtrl.on_post("/token", 500u16, "{}")
+        assert resolve_put_token_cached(tokens, puts, "err500", ok.clone()) is Option.None
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/token", 200u16, "{}")
+        assert resolve_put_token_cached(tokens, puts, "badresp", ok.clone()) is Option.None
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/token" },
+            http.RequestError.Transport { detail: "boom" },
+        )
+        assert resolve_put_token_cached(tokens, puts, "transport", ok) is Option.None
+        wipe_caches(move tokens, move puts)
+    }
+}
+
+test "expired token is never forwarded; still-valid last good is kept on refresh failure" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        http.ClientStubCtrl.on_post("/token", 200u16, "{\"access_token\":\"tok-1\",\"expires_in\":3600}")
+        let tokens: std.sync.Mutex<TokenCache> = std.sync.Mutex.new<TokenCache>(TokenCache.new())
+        let puts: std.sync.Mutex<PutCache> = std.sync.Mutex.new<PutCache>(PutCache.new())
+        let value: Value = t_client_creds(
+            "https://oauth2.example/token",
+            SecretRef.Literal { text: "cid" },
+            SecretRef.Literal { text: "sec" },
+            Vec.new(),
+        )
+        assert resolve_put_token_cached(tokens, puts, "entry", value.clone()) is Option.Some { value: "tok-1" }
+        assert http.ClientStubCtrl.request_count() == 1u64
+        std.sys.Clock.Test.advance(std.time.nanos(3_540_000_000_000u64))
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/token", 500u16, "{}")
+        assert resolve_put_token_cached(tokens, puts, "entry", value.clone()) is Option.Some { value: "tok-1" }
+        assert http.ClientStubCtrl.request_count() == 2u64
+        std.sys.Clock.Test.advance(std.time.nanos(60_000_000_000u64))
+        assert resolve_put_token_cached(tokens, puts, "entry", value.clone()) is Option.None
+        assert http.ClientStubCtrl.request_count() == 3u64
+        assert resolve_put_token_cached(tokens, puts, "never", value.clone()) is Option.None
+        assert http.ClientStubCtrl.request_count() == 4u64
+        wipe_caches(move tokens, move puts)
+    }
+}
+
+test "token cache wipes access and refresh tokens" {
+    let cache: TokenCache = TokenCache.new()
+    cache.store("k", FetchedToken {
+        access_token: "at-secret",
+        refresh_token: "rt-secret",
+        expires_at_ns: 4_102_444_800_000_000_000u64,
+    })
+    cache.wipe()
+    assert cache.items.len() == 1u64
+    assert cache.items[0].access_token.len() == 0u64
+    assert cache.items[0].refresh_token.len() == 0u64
+    assert !cache.items[0].has_token
+    assert cache.items[0].expires_at_ns == 0u64
+}

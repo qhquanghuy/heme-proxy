@@ -151,10 +151,13 @@ priv fn bump_metrics(
 
 priv fn release_caches(
     move put_cache: std.sync.Mutex<PutCache>,
+    move token_cache: std.sync.Mutex<TokenCache>,
     move aws_cache: std.sync.Mutex<AwsCredsCache>,
 ) {
     let put: PutCache = std.sync.Mutex.into_inner<PutCache>(move put_cache)
     put.wipe()
+    let tokens: TokenCache = std.sync.Mutex.into_inner<TokenCache>(move token_cache)
+    tokens.wipe()
     let aws: AwsCredsCache = std.sync.Mutex.into_inner<AwsCredsCache>(move aws_cache)
     aws.wipe()
 }
@@ -162,6 +165,7 @@ priv fn release_caches(
 priv fn run_auth_chain(
     cfg: Config,
     put_cache: std.sync.Mutex<PutCache>,
+    token_cache: std.sync.Mutex<TokenCache>,
     aws_cache: std.sync.Mutex<AwsCredsCache>,
     move req: Req,
     mut trace: AuditTrace,
@@ -196,12 +200,21 @@ priv fn run_auth_chain(
                 }
             }
             .Put { put } => {
-                let resolved: Option<str> = std.sync.Mutex.with<PutCache, Option<str>>(
-                    put_cache,
-                    |mut c: PutCache| -> Option<str> {
-                        c.resolve(entry.name.clone(), put.value.clone())
-                    },
-                )
+                let is_token_source: bool = match put.value {
+                    .OAuth2 { .. } => true,
+                    .Gcp { .. } => true,
+                    _ => false,
+                }
+                let resolved: Option<str> = if is_token_source {
+                    resolve_put_token_cached(token_cache, put_cache, entry.name.clone(), put.value.clone())
+                } else {
+                    std.sync.Mutex.with<PutCache, Option<str>>(
+                        put_cache,
+                        |mut c: PutCache| -> Option<str> {
+                            c.resolve(entry.name.clone(), put.value.clone())
+                        },
+                    )
+                }
                 match resolved {
                     Option.Some(value) => {
                         let (next, res): (Req, Outcome) = apply_put(
@@ -221,11 +234,16 @@ priv fn run_auth_chain(
                         }
                     }
                     Option.None => {
+                        let reason: str = if is_token_source {
+                            "token_unavailable"
+                        } else {
+                            "secret_unavailable"
+                        }
                         let annotations: Vec<Annotation> = [
-                            Annotation { key: "reason", value: "secret_unavailable" },
+                            Annotation { key: "reason", value: reason.clone() },
                         ]
                         trace.record(entry.name.clone(), "reject", move annotations)
-                        outcome = Outcome.Reject { status: 500u16, reason: "secret_unavailable" }
+                        outcome = Outcome.Reject { status: 500u16, reason: reason.clone() }
                     }
                 }
             }
@@ -239,6 +257,7 @@ priv fn handle_proxy_request(
     cfg: Config,
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
     put_cache: std.sync.Mutex<PutCache>,
+    token_cache: std.sync.Mutex<TokenCache>,
     aws_cache: std.sync.Mutex<AwsCredsCache>,
     pending: std.sync.Mutex<Map<u64, PendingAudit>>,
     meta: http.RequestMeta,
@@ -259,7 +278,7 @@ priv fn handle_proxy_request(
     }
     let (after_pre, pre_outcome): (Req, Outcome) = preflight_request(cfg.gate, move proxy_req, mut trace)
     let (out_req, outcome): (Req, Outcome) = match pre_outcome {
-        Outcome.Continue => run_auth_chain(cfg, put_cache, aws_cache, move after_pre, mut trace),
+        Outcome.Continue => run_auth_chain(cfg, put_cache, token_cache, aws_cache, move after_pre, mut trace),
         other => (after_pre, other),
     }
     let rejected_by: str = ""
@@ -316,9 +335,10 @@ pub layer ProxyExchange(
     tls: bool,
 ): http.Exchange needs { http.Client, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let put_cache: std.sync.Mutex<PutCache> = std.sync.Mutex.new<PutCache>(PutCache.new())
+    let token_cache: std.sync.Mutex<TokenCache> = std.sync.Mutex.new<TokenCache>(TokenCache.new())
     let aws_cache: std.sync.Mutex<AwsCredsCache> = std.sync.Mutex.new<AwsCredsCache>(AwsCredsCache.new())
     let pending: std.sync.Mutex<Map<u64, PendingAudit>> = std.sync.Mutex.new<Map<u64, PendingAudit>>(Map.new<u64, PendingAudit>())
-    defer release_caches(move put_cache, move aws_cache)
+    defer release_caches(move put_cache, move token_cache, move aws_cache)
     defer release_pending(move pending)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -333,7 +353,7 @@ pub layer ProxyExchange(
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        handle_proxy_request(cfg, metrics, put_cache, aws_cache, pending, meta, tls, mut req)
+        handle_proxy_request(cfg, metrics, put_cache, token_cache, aws_cache, pending, meta, tls, mut req)
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {

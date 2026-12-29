@@ -1,0 +1,352 @@
+namespace heme_proxy;
+
+pub const TOKEN_REFRESH_EARLY_NS: u64 = 60_000_000_000u64
+pub const GCP_DEFAULT_TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+
+@derive(std.Eq)
+pub struct TokenItem {
+    pub cache_key: str,
+    pub has_token: bool,
+    pub access_token: str,
+    pub refresh_token: str,
+    pub expires_at_ns: u64,
+}
+
+@derive(std.Eq)
+pub struct TokenCache {
+    pub items: Vec<TokenItem>,
+}
+
+@derive(std.Eq)
+pub struct FetchedToken {
+    pub access_token: str,
+    pub refresh_token: str,
+    pub expires_at_ns: u64,
+}
+
+pub fn TokenCache.new() -> TokenCache {
+    TokenCache { items: Vec.new() }
+}
+
+/// Zeroizes cached tokens and rotated refresh tokens in place.
+pub fn TokenCache.wipe(mut cache: TokenCache) {
+    for item in mut cache.items {
+        std.text.zeroize(mut item.access_token)
+        std.text.zeroize(mut item.refresh_token)
+        item.has_token = false
+        item.expires_at_ns = 0u64
+    }
+}
+
+pub fn TokenCache.lookup(cache: TokenCache, cache_key: str) -> Option<TokenItem> {
+    for i in 0..cache.items.len() {
+        if cache.items[i].cache_key == cache_key {
+            return Option.Some(cache.items[i].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn TokenCache.store(mut cache: TokenCache, cache_key: str, token: FetchedToken) {
+    for i in 0..cache.items.len() {
+        if cache.items[i].cache_key == cache_key {
+            cache.items[i].has_token = true
+            cache.items[i].access_token = token.access_token.clone()
+            cache.items[i].refresh_token = token.refresh_token.clone()
+            cache.items[i].expires_at_ns = token.expires_at_ns
+            return
+        }
+    }
+    cache.items.push(TokenItem {
+        cache_key: cache_key.clone(),
+        has_token: true,
+        access_token: token.access_token.clone(),
+        refresh_token: token.refresh_token.clone(),
+        expires_at_ns: token.expires_at_ns,
+    })
+}
+
+@derive(std.Json)
+pub struct AdcFile {
+    @std.Json(rename: "type") pub kind: str = "",
+    pub client_id: str = "",
+    pub client_secret: str = "",
+    pub refresh_token: str = "",
+    @std.Json(rename: "token_uri") pub token_uri: str = "",
+}
+
+@derive(std.Json)
+pub struct TokenResponse {
+    pub access_token: str = "",
+    pub expires_in: u64 = 0u64,
+    pub token_type: str = "",
+    pub refresh_token: str = "",
+}
+
+priv fn push_form_pair(mut out: str, key: str, value: str) {
+    if out.len() > 0u64 {
+        out.push("&")
+    }
+    out.push(key)
+    out.push("=")
+    std.url.encode_form(mut out, value)
+}
+
+pub fn build_token_form(
+    grant_type: str,
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+    scopes: Vec<str>,
+) -> str {
+    let out: str = ""
+    push_form_pair(mut out, "grant_type", grant_type)
+    push_form_pair(mut out, "client_id", client_id)
+    push_form_pair(mut out, "client_secret", client_secret)
+    if refresh_token.len() > 0u64 {
+        push_form_pair(mut out, "refresh_token", refresh_token)
+    }
+    if scopes.len() > 0u64 {
+        push_form_pair(mut out, "scope", std.text.join(scopes, " "))
+    }
+    out
+}
+
+priv fn post_token_form(endpoint: str, form: str, now_ns: u64) -> Option<FetchedToken> needs { http.Client } {
+    if !std.text.starts_with(endpoint, "https://") {
+        return Option.None
+    }
+    let request: http.ClientRequest = try {
+        http.ClientRequest.new(http.Method.Post, endpoint)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_text_body(form)
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken => return Option.None,
+        http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } => return Option.None,
+    }
+    let response: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return Option.None,
+    }
+    if !response.is_ok() {
+        return Option.None
+    }
+    let text: str = try {
+        response.text()?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return Option.None,
+    }
+    let decoded: TokenResponse = try {
+        std.json.decode<TokenResponse>(text)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    if decoded.access_token.len() == 0u64 || decoded.expires_in == 0u64 {
+        return Option.None
+    }
+    Option.Some(FetchedToken {
+        access_token: decoded.access_token.clone(),
+        refresh_token: decoded.refresh_token.clone(),
+        expires_at_ns: now_ns.saturating_add(decoded.expires_in.saturating_mul(1_000_000_000u64)),
+    })
+}
+
+priv fn resolve_secret(
+    put_cache: std.sync.Mutex<PutCache>,
+    cache_key: str,
+    ref: SecretRef,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    std.sync.Mutex.with<PutCache, Option<str>>(put_cache, |mut c: PutCache| -> Option<str> {
+        c.resolve_secret_ref(cache_key.clone(), ref.clone())
+    })
+}
+
+priv fn cached_refresh_token(cached: Option<TokenItem>) -> str {
+    match cached {
+        Option.Some(item) => if item.has_token { item.refresh_token.clone() } else { "" },
+        Option.None => "",
+    }
+}
+
+priv fn try_oauth_refresh(
+    endpoint: str,
+    client_id: str,
+    client_secret: str,
+    scopes: Vec<str>,
+    candidate: str,
+    now_ns: u64,
+) -> Option<FetchedToken> needs { http.Client } {
+    let form: str = build_token_form("refresh_token", client_id, client_secret, candidate.clone(), scopes)
+    let Option.Some(fetched) = post_token_form(endpoint, form, now_ns) else { return Option.None }
+    let next_refresh: str = if fetched.refresh_token.len() > 0u64 {
+        fetched.refresh_token.clone()
+    } else {
+        candidate
+    }
+    Option.Some(FetchedToken {
+        access_token: fetched.access_token.clone(),
+        refresh_token: next_refresh,
+        expires_at_ns: fetched.expires_at_ns,
+    })
+}
+
+priv fn fetch_oauth2(
+    put_cache: std.sync.Mutex<PutCache>,
+    cache_key: str,
+    grant: OAuth2Grant,
+    token_endpoint: str,
+    client_id_ref: SecretRef,
+    client_secret_ref: SecretRef,
+    refresh_ref: Option<SecretRef>,
+    scopes: Vec<str>,
+    cached: Option<TokenItem>,
+    now_ns: u64,
+) -> Option<FetchedToken> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let Option.Some(client_id) = resolve_secret(put_cache, "${cache_key}|client_id", client_id_ref) else { return Option.None }
+    let Option.Some(client_secret) = resolve_secret(put_cache, "${cache_key}|client_secret", client_secret_ref) else { return Option.None }
+    match grant {
+        .ClientCredentials => {
+            let form: str = build_token_form("client_credentials", client_id, client_secret, "", scopes)
+            post_token_form(token_endpoint, form, now_ns)
+        }
+        .RefreshToken => {
+            let Option.Some(ref_spec) = refresh_ref else { return Option.None }
+            let Option.Some(configured_refresh) = resolve_secret(put_cache, "${cache_key}|refresh_token", ref_spec) else { return Option.None }
+            let prev_rotated: str = cached_refresh_token(cached)
+            let candidates: Vec<str> = Vec.new()
+            if prev_rotated.len() > 0u64 {
+                candidates.push(prev_rotated.clone())
+            }
+            if configured_refresh != prev_rotated {
+                candidates.push(configured_refresh.clone())
+            }
+            for i in 0..candidates.len() {
+                match try_oauth_refresh(token_endpoint, client_id.clone(), client_secret.clone(), scopes.clone(), candidates[i].clone(), now_ns) {
+                    Option.Some(t) => return Option.Some(t),
+                    Option.None => {}
+                }
+            }
+            Option.None
+        }
+    }
+}
+
+priv fn read_adc(path: str) -> Option<AdcFile> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return Option.None,
+    }
+    try {
+        Option.Some(std.json.decode<AdcFile>(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn fetch_gcp(
+    adc_path: str,
+    scopes: Vec<str>,
+    cached: Option<TokenItem>,
+    now_ns: u64,
+) -> Option<FetchedToken> needs { http.Client, std.sys.Fs } {
+    let Option.Some(adc) = read_adc(adc_path) else { return Option.None }
+    if adc.kind != "authorized_user" {
+        return Option.None
+    }
+    if adc.client_id.len() == 0u64 || adc.client_secret.len() == 0u64 || adc.refresh_token.len() == 0u64 {
+        return Option.None
+    }
+    let endpoint: str = if adc.token_uri.len() > 0u64 {
+        adc.token_uri.clone()
+    } else {
+        GCP_DEFAULT_TOKEN_URL.clone()
+    }
+    let prev_rotated: str = cached_refresh_token(cached)
+    let candidates: Vec<str> = Vec.new()
+    if prev_rotated.len() > 0u64 {
+        candidates.push(prev_rotated.clone())
+    }
+    if adc.refresh_token != prev_rotated {
+        candidates.push(adc.refresh_token.clone())
+    }
+    for i in 0..candidates.len() {
+        match try_oauth_refresh(
+            endpoint,
+            adc.client_id.clone(),
+            adc.client_secret.clone(),
+            scopes.clone(),
+            candidates[i].clone(),
+            now_ns,
+        ) {
+            Option.Some(t) => return Option.Some(t),
+            Option.None => {}
+        }
+    }
+    Option.None
+}
+
+/// Resolves a cached OAuth2/GCP access token, refreshing early and never returning an expired token.
+pub fn resolve_put_token_cached(
+    token_cache: std.sync.Mutex<TokenCache>,
+    put_cache: std.sync.Mutex<PutCache>,
+    cache_key: str,
+    value: Value,
+) -> Option<str> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let cached: Option<TokenItem> = std.sync.Mutex.with<TokenCache, Option<TokenItem>>(
+        token_cache,
+        |mut c: TokenCache| -> Option<TokenItem> { c.lookup(cache_key.clone()) },
+    )
+    let cached_valid: bool = match cached {
+        Option.Some(item) => item.has_token && item.access_token.len() > 0u64 && now_ns < item.expires_at_ns,
+        Option.None => false,
+    }
+    if cached_valid {
+        match cached {
+            Option.Some(item) => {
+                if now_ns.saturating_add(TOKEN_REFRESH_EARLY_NS) < item.expires_at_ns {
+                    return Option.Some(item.access_token.clone())
+                }
+            }
+            Option.None => {}
+        }
+    }
+    let value_kind: Value = value.clone()
+    let fetched: Option<FetchedToken> = match value_kind {
+        .OAuth2 { grant, token_endpoint, client_id, client_secret, refresh_token, scopes } => fetch_oauth2(
+            put_cache,
+            cache_key.clone(),
+            grant,
+            token_endpoint,
+            client_id,
+            client_secret,
+            refresh_token,
+            scopes,
+            cached.clone(),
+            now_ns,
+        ),
+        .Gcp { variant: _, adc_path, scopes } => fetch_gcp(adc_path, scopes, cached.clone(), now_ns),
+        _ => Option.None,
+    }
+    match fetched {
+        Option.Some(token) => {
+            let out: str = token.access_token.clone()
+            std.sync.Mutex.with<TokenCache, ()>(token_cache, |mut c: TokenCache| -> () {
+                c.store(cache_key.clone(), token.clone())
+            })
+            Option.Some(out)
+        }
+        Option.None => {
+            if cached_valid {
+                match cached {
+                    Option.Some(item) => Option.Some(item.access_token.clone()),
+                    Option.None => Option.None,
+                }
+            } else {
+                Option.None
+            }
+        }
+    }
+}

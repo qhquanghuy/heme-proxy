@@ -217,3 +217,24 @@
   implemented until R4"); Hmac remains rejected until R5.
 - `PutCache.wipe` zeroizes values and clears cached state; flake asserts heme gcpAuth
   remains blocked until R4 while swaps map to file [`auth.put`] entries.
+
+## R4 OAuth2 + GCP ADC token sources
+
+- `src/transforms/token.blood` adds TokenCache (per-entry access token, rotated refresh
+  token kept in memory only, expiry actual + 60s early refresh window, mutex snapshot/
+  store pattern like AWS); client_credentials and refresh_token grants post form-encoded
+  bodies to https-only token endpoints; secret sub-values resolve through PutCache
+  file/literal TTL+last-good cache; rotated refresh tokens are never written back to
+  files and the configured file is tried as fallback if the rotated token fails.
+- GCP ADC authorized_user flow reads ADC JSON (client_id/client_secret/refresh_token,
+  token_uri or default https://oauth2.googleapis.com/token) on refresh; service_account
+  remains rejected at parse.
+- Fail-closed: never-loaded or expired token with failed refresh -> None -> listener 500
+  token_unavailable; still-valid last good is returned if early refresh fails; expired
+  tokens are never forwarded. Audit records entry name/action only; TokenCache.wipe
+  zeroizes access + refresh tokens (intermediate clones not zeroized, as before).
+- Listener gained a TokenCache mutex wiped on release; Put OAuth2/GCP sources resolve
+  via TokenCache; file/literal Put unchanged. Flake gcpAuth assertion removed (generator
+  already emitted gcp put entries); local check script tests client_credentials,
+  refresh_token rotation, short-lived expiry/failure, GCP ADC token_uri via test CA, and
+  secret/token leak checks.

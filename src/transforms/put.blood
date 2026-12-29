@@ -37,8 +37,20 @@ fn trim_eol(s: str) -> str {
     s[0u64..end].clone()
 }
 
+/// Resolves a token/secret sub-value (literal or file, file cached with TTL/last-good).
+pub fn PutCache.resolve_secret_ref(
+    mut cache: PutCache,
+    cache_key: str,
+    ref: SecretRef,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match ref {
+        .Literal { text } => Option.Some(text.clone()),
+        .File { path, ttl_ms } => resolve_file(mut cache, cache_key, path, ttl_ms),
+    }
+}
+
 /// Resolves a Put source. File sources re-read after TTL; a failed read keeps the last good
-/// value. Literal sources are returned directly. OAuth2/Gcp are rejected at config load.
+/// value. Literal sources are returned directly. OAuth2/Gcp resolve via TokenCache instead.
 pub fn PutCache.resolve(
     mut cache: PutCache,
     cache_key: str,
