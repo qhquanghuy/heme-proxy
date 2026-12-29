@@ -1,0 +1,183 @@
+namespace heme_proxy;
+
+/// Upper bound on buffered ClientHello bytes accepted before giving up on SNI peek.
+pub const SNI_PEEK_LIMIT: u64 = 131_072u64;
+
+/// Outcome of peeking the SNI host name from the start of a TLS connection.
+pub enum ClientHelloSni {
+    NeedMore,
+    NoSni,
+    Host { name: str },
+    Invalid,
+}
+
+@derive(Copy)
+priv struct SniReader {
+    priv at: u64,
+    priv end: u64,
+}
+
+priv fn sni_left(r: SniReader) -> u64 {
+    r.end - r.at
+}
+
+priv fn sni_take(mut r: SniReader, n: u64) -> Option<u64> {
+    if r.end - r.at < n { return Option.None }
+    let at: u64 = r.at
+    r.at = at + n
+    Option.Some(at)
+}
+
+priv fn sni_u8(mut r: SniReader, src: [u8]) -> Option<u8> {
+    let at: u64 = sni_take(mut r, 1u64)?
+    Option.Some(src[at])
+}
+
+priv fn sni_u16(mut r: SniReader, src: [u8]) -> Option<u16> {
+    let at: u64 = sni_take(mut r, 2u64)?
+    let hi: u32 = src[at].to_u32() << 8u32
+    let lo: u32 = src[at + 1u64].to_u32()
+    Option.Some((hi | lo).to_u16())
+}
+
+priv fn sni_vec(mut r: SniReader, src: [u8], width: u64) -> Option<SniReader> {
+    let at: u64 = sni_take(mut r, width)?
+    let n: u64 = if width == 1u64 {
+        src[at].to_u64()
+    } else if width == 2u64 {
+        let hi: u32 = src[at].to_u32() << 8u32
+        let lo: u32 = src[at + 1u64].to_u32()
+        (hi | lo).to_u64()
+    } else {
+        let a: u32 = src[at].to_u32() << 16u32
+        let b: u32 = src[at + 1u64].to_u32() << 8u32
+        let c: u32 = src[at + 2u64].to_u32()
+        (a | b | c).to_u64()
+    }
+    let start: u64 = sni_take(mut r, n)?
+    Option.Some(SniReader { at: start, end: start + n })
+}
+
+priv fn sni_done(r: SniReader) -> bool {
+    r.at == r.end
+}
+
+priv fn sni_host_ok(raw: [u8]) -> bool {
+    if raw.len == 0u64 || raw.len > 253u64 || raw[raw.len - 1u64] == 46u8 { return false }
+    let labels: u64 = 0u64
+    let start: u64 = 0u64
+    for i in 0..raw.len {
+        let b: u8 = raw[i]
+        if b == 46u8 {
+            if i == start || i - start > 63u64 { return false }
+            if raw[start] == 45u8 || raw[i - 1u64] == 45u8 { return false }
+            labels = labels + 1u64
+            start = i + 1u64
+        } else {
+            if b >= 128u8 || b <= 32u8 || b == 127u8 { return false }
+            let alnum: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            if !alnum && b != 45u8 && b != 95u8 { return false }
+        }
+    }
+    let tail: u64 = raw.len - start
+    if tail == 0u64 || tail > 63u64 { return false }
+    if raw[start] == 45u8 || raw[raw.len - 1u64] == 45u8 { return false }
+    labels + 1u64 >= 1u64
+}
+
+priv fn parse_sni_extension(src: [u8], body: SniReader) -> Result<Option<SniReader>, ()> {
+    let b: SniReader = body
+    let Option.Some(list) = sni_vec(mut b, src, 2u64) else { return Result.Err(()) }
+    if !sni_done(b) || sni_left(list) == 0u64 { return Result.Err(()) }
+    let host: Option<SniReader> = Option.None
+    while list.at < list.end {
+        let Option.Some(kind) = sni_u8(mut list, src) else { return Result.Err(()) }
+        let Option.Some(name) = sni_vec(mut list, src, 2u64) else { return Result.Err(()) }
+        if sni_left(name) == 0u64 { return Result.Err(()) }
+        if kind == 0u8 {
+            if host is Option.Some(_) { return Result.Err(()) }
+            let raw: [u8] = src[name.at..name.end]
+            if !sni_host_ok(raw) { return Result.Err(()) }
+            host = Option.Some(name)
+        } else {
+            return Result.Err(())
+        }
+    }
+    Result.Ok(host)
+}
+
+priv fn parse_client_hello(msg: [u8]) -> ClientHelloSni {
+    if msg.len < 4u64 || msg[0] != 1u8 { return ClientHelloSni.Invalid }
+    let r: SniReader = SniReader { at: 4u64, end: msg.len }
+    let Option.Some(_) = sni_u16(mut r, msg) else { return ClientHelloSni.Invalid }
+    let Option.Some(_) = sni_take(mut r, 32u64) else { return ClientHelloSni.Invalid }
+    let Option.Some(_) = sni_vec(mut r, msg, 1u64) else { return ClientHelloSni.Invalid }
+    let Option.Some(_) = sni_vec(mut r, msg, 2u64) else { return ClientHelloSni.Invalid }
+    let Option.Some(_) = sni_vec(mut r, msg, 1u64) else { return ClientHelloSni.Invalid }
+    if sni_left(r) == 0u64 { return ClientHelloSni.NoSni }
+    let Option.Some(exts) = sni_vec(mut r, msg, 2u64) else { return ClientHelloSni.Invalid }
+    if !sni_done(r) { return ClientHelloSni.Invalid }
+    let host: Option<SniReader> = Option.None
+    while exts.at < exts.end {
+        let Option.Some(ty) = sni_u16(mut exts, msg) else { return ClientHelloSni.Invalid }
+        let Option.Some(body) = sni_vec(mut exts, msg, 2u64) else { return ClientHelloSni.Invalid }
+        if ty == 0u16 {
+            let parsed: Result<Option<SniReader>, ()> = parse_sni_extension(msg, body)
+            match parsed {
+                Result.Ok(found) => match found {
+                    Option.Some(name) => host = Option.Some(name),
+                    Option.None => {},
+                },
+                Result.Err(_) => return ClientHelloSni.Invalid,
+            }
+        }
+    }
+    match host {
+        Option.None => ClientHelloSni.NoSni,
+        Option.Some(name) => {
+            let raw: [u8] = msg[name.at..name.end]
+            let text: str = try {
+                std.bytes.to_str_ascii(raw)?
+            } catch {
+                std.Malformed { .. } => return ClientHelloSni.Invalid,
+            }
+            ClientHelloSni.Host { name: std.text.lower(text) }
+        }
+    }
+}
+
+/// Reads the SNI host from raw TLS records accumulated at the front of `bytes`. Never consumes
+/// the bytes; the caller still feeds them to the TLS handshake.
+pub fn client_hello_sni(bytes: [u8]) -> ClientHelloSni {
+    let at: u64 = 0u64
+    let inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    while at < bytes.len {
+        let rec: [u8] = bytes[at..bytes.len]
+        let frame: tls.Frame = try {
+            tls.record_frame(rec)?
+        } catch {
+            tls.RuleBroken { .. } => return ClientHelloSni.Invalid,
+        }
+        match frame {
+            tls.Frame.Partial => return ClientHelloSni.NeedMore,
+            tls.Frame.Whole { kind, len } => {
+                let total: u64 = 5u64 + len
+                at += total
+                match kind {
+                    tls.RecordKind.Handshake => {
+                        inbox.push_bytes(rec[5u64..total])
+                        let msg: [u8] = inbox.view_of()
+                        if msg.len < 4u64 { continue }
+                        let body_len: u64 = (msg[1].to_u64() << 16u64) | (msg[2].to_u64() << 8u64) | msg[3].to_u64()
+                        if body_len > 65_536u64 { return ClientHelloSni.Invalid }
+                        let msg_len: u64 = 4u64 + body_len
+                        if msg.len < msg_len { continue }
+                        return parse_client_hello(msg[0..msg_len])
+                    }
+                    _ => return ClientHelloSni.Invalid,
+                }
+            }
+        }
+    }
+    ClientHelloSni.NeedMore
+}

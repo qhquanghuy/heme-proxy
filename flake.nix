@@ -6,10 +6,10 @@
       pkgs = nixpkgs.legacyPackages.${system};
       blood = pkgs.stdenv.mkDerivation {
         pname = "blood";
-        version = "0.0.23";
+        version = "0.0.26";
         src = pkgs.fetchurl {
-          url = "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz";
-          sha256 = "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a";
+          url = "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz";
+          sha256 = "1rn1c97d6psh56nf7s7fcrjigigfj2wrssfm6np144c382ambn28";
         };
         sourceRoot = ".";
         dontFixup = true;

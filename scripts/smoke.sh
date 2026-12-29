@@ -254,6 +254,13 @@ sleep 0.1
 grep -Fq '"action":"warn"' "$d/proxy.log"
 echo "ok   unmatched path allowed in warn mode with warn audit"
 
+out=$(curl -sS --max-time 5 --cacert "$d/ca/ca.crt" \
+  --connect-to "unlisted.test:${target_port}:127.0.0.1:${https_port}" \
+  -H "Host: localhost:${target_port}" \
+  "https://unlisted.test:${target_port}/unlisted-sni")
+grep -Fq '"path": "/unlisted-sni"' <<<"$out"
+echo "ok   non-allowlisted SNI is intercepted in warn mode"
+
 missing_code=$(curl -sS --max-time 5 --cacert "$d/ca/ca.crt" --connect-to "localhost:${target_port}:127.0.0.1:${https_port}" \
   -o "$d/missing.body" -w '%{http_code}' "https://localhost:${target_port}/api/v1/chat/completions")
 [[ "$missing_code" == "403" ]]
@@ -273,13 +280,6 @@ if grep -Fq "smoke-aws-secret-key-123" "$d/proxy.log" || grep -Fq "smoke-aws-ses
 fi
 echo "ok   proxy log and config do not contain real secret"
 
-set +e
-curl -sS --max-time 5 --cacert "$d/ca/ca.crt" --connect-to "evil.test:443:127.0.0.1:${https_port}" "https://evil.test/" >/dev/null 2>&1
-evil_rc=$?
-set -e
-[[ $evil_rc -ne 0 ]]
-echo "ok   unknown SNI fails handshake"
-
 enforce_http_port=19081
 enforce_https_port=19444
 enforce_metrics_port=19091
@@ -293,6 +293,12 @@ for _ in $(seq 1 80); do
   fi
   sleep 0.1
 done
+set +e
+curl -sS --max-time 5 --cacert "$d/ca/ca.crt" --connect-to "evil.test:443:127.0.0.1:${enforce_https_port}" "https://evil.test/" >/dev/null 2>&1
+evil_rc=$?
+set -e
+[[ $evil_rc -ne 0 ]]
+echo "ok   unknown SNI fails handshake in enforce mode"
 reject_code=$(curl -sS --max-time 5 --cacert "$d/ca/ca.crt" \
   --connect-to "localhost:${target_port}:127.0.0.1:${enforce_https_port}" \
   -o "$d/reject.body" -w '%{http_code}' "https://localhost:${target_port}/other")

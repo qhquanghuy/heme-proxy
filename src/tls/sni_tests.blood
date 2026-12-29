@@ -1,0 +1,95 @@
+namespace heme_proxy;
+
+priv fn test_push_u16(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+    out.push_byte((v & 0xffu16).to_u8())
+}
+
+priv fn test_client_hello(host: str) -> Vec<u8> {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    test_push_u16(mut body, 0x0303u16)
+    for _ in 0..32u64 { body.push_byte(0u8) }
+    body.push_byte(0u8)
+    test_push_u16(mut body, 2u16)
+    test_push_u16(mut body, 0x1301u16)
+    body.push_byte(1u8)
+    body.push_byte(0u8)
+    let exts: std.bytes.Bytes = std.bytes.Bytes.new()
+    if host.len > 0u64 {
+        let list: std.bytes.Bytes = std.bytes.Bytes.new()
+        list.push_byte(0u8)
+        let hb: [u8] = host
+        test_push_u16(mut list, hb.len.to_u16())
+        list.push_bytes(hb)
+        let ext_body: std.bytes.Bytes = std.bytes.Bytes.new()
+        test_push_u16(mut ext_body, list.len().to_u16())
+        ext_body.push_bytes(list.view_of())
+        test_push_u16(mut exts, 0u16)
+        test_push_u16(mut exts, ext_body.len().to_u16())
+        exts.push_bytes(ext_body.view_of())
+    }
+    test_push_u16(mut body, exts.len().to_u16())
+    body.push_bytes(exts.view_of())
+    let hs: std.bytes.Bytes = std.bytes.Bytes.new()
+    hs.push_byte(1u8)
+    let blen: u64 = body.len()
+    hs.push_byte(((blen >> 16u64) & 0xffu64).to_u8())
+    hs.push_byte(((blen >> 8u64) & 0xffu64).to_u8())
+    hs.push_byte((blen & 0xffu64).to_u8())
+    hs.push_bytes(body.view_of())
+    let rec: std.bytes.Bytes = std.bytes.Bytes.new()
+    rec.push_byte(22u8)
+    rec.push_byte(3u8)
+    rec.push_byte(1u8)
+    test_push_u16(mut rec, hs.len().to_u16())
+    rec.push_bytes(hs.view_of())
+    rec.into_vec()
+}
+
+priv fn test_split_records(raw: [u8], at: u64) -> Vec<u8> {
+    let hs: [u8] = raw[5u64..raw.len]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(22u8)
+    out.push_byte(3u8)
+    out.push_byte(1u8)
+    test_push_u16(mut out, at.to_u16())
+    out.push_bytes(hs[0..at])
+    out.push_byte(22u8)
+    out.push_byte(3u8)
+    out.push_byte(1u8)
+    test_push_u16(mut out, (hs.len - at).to_u16())
+    out.push_bytes(hs[at..hs.len])
+    out.into_vec()
+}
+
+test "client_hello_sni extracts the lowercased host" {
+    let raw: Vec<u8> = test_client_hello("Example.COM")
+    match client_hello_sni(raw.view_of()) {
+        ClientHelloSni.Host { name } => assert name == "example.com",
+        _ => assert false,
+    }
+}
+
+test "client_hello_sni spans multiple handshake records" {
+    let raw: Vec<u8> = test_client_hello("multi.example")
+    let split: Vec<u8> = test_split_records(raw.view_of(), 9u64)
+    match client_hello_sni(split.view_of()) {
+        ClientHelloSni.Host { name } => assert name == "multi.example",
+        _ => assert false,
+    }
+}
+
+test "client_hello_sni reports NeedMore for a partial record" {
+    let raw: Vec<u8> = test_client_hello("localhost")
+    assert client_hello_sni(raw.view_of()[0..8u64]) is ClientHelloSni.NeedMore
+}
+
+test "client_hello_sni reports NoSni when the extension is absent" {
+    let raw: Vec<u8> = test_client_hello("")
+    assert client_hello_sni(raw.view_of()) is ClientHelloSni.NoSni
+}
+
+test "client_hello_sni rejects a non-handshake record" {
+    let raw: Vec<u8> = [0u8, 3u8, 1u8, 0u8, 1u8, 0u8]
+    assert client_hello_sni(raw.view_of()) is ClientHelloSni.Invalid
+}
