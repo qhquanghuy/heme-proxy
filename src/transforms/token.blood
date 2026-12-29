@@ -179,13 +179,11 @@ priv fn post_token_form(endpoint: str, form: str, now_ns: u64) -> Option<Fetched
 }
 
 priv fn resolve_secret(
-    put_cache: std.sync.Mutex<PutCache>,
+    put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
     cache_key: str,
     ref: SecretRef,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    std.sync.Mutex.with<PutCache, Option<str>>(put_cache, |mut c: PutCache| -> Option<str> {
-        c.resolve_secret_ref(cache_key.clone(), ref.clone())
-    })
+    resolve_secret_ref_shared(put_cache, cache_key, ref)
 }
 
 priv fn cached_refresh_token(cached: Option<TokenItem>) -> str {
@@ -218,7 +216,7 @@ priv fn try_oauth_refresh(
 }
 
 priv fn fetch_oauth2(
-    put_cache: std.sync.Mutex<PutCache>,
+    put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
     cache_key: str,
     grant: OAuth2Grant,
     token_endpoint: str,
@@ -313,15 +311,34 @@ priv fn fetch_gcp(
     Option.None
 }
 
-/// Resolves a cached OAuth2/GCP access token, refreshing early and never returning an expired token.
+/// Non-blocking request-path lookup: returns only a still-valid cached token; never refreshes.
+pub fn peek_put_token_cached(
+    token_cache: std.sync.Shared<std.sync.Mutex<TokenCache>>,
+    cache_key: str,
+) -> Option<str> needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    std.sync.Shared.with_mutex<TokenCache, Option<str>>(token_cache, |mut c: TokenCache| -> Option<str> {
+        match c.lookup(cache_key.clone()) {
+            Option.Some(item) => if token_item_still_valid(item, now_ns) {
+                Option.Some(item.access_token.clone())
+            } else {
+                Option.None
+            },
+            Option.None => Option.None,
+        }
+    })
+}
+
+/// Background-only refresh path: resolves a cached OAuth2/GCP access token, refreshing early and
+/// never returning an expired token. Must not run on a reactor/frontend loop.
 pub fn resolve_put_token_cached(
-    token_cache: std.sync.Mutex<TokenCache>,
-    put_cache: std.sync.Mutex<PutCache>,
+    token_cache: std.sync.Shared<std.sync.Mutex<TokenCache>>,
+    put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
     cache_key: str,
     value: Value,
 ) -> Option<str> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let now_ns: u64 = std.sys.Clock.now()
-    let cached: Option<TokenItem> = std.sync.Mutex.with<TokenCache, Option<TokenItem>>(
+    let cached: Option<TokenItem> = std.sync.Shared.with_mutex<TokenCache, Option<TokenItem>>(
         token_cache,
         |mut c: TokenCache| -> Option<TokenItem> { c.lookup(cache_key.clone()) },
     )
@@ -359,14 +376,14 @@ pub fn resolve_put_token_cached(
     match fetched {
         Option.Some(token) => {
             let out: str = token.access_token.clone()
-            std.sync.Mutex.with<TokenCache, ()>(token_cache, |mut c: TokenCache| -> () {
+            std.sync.Shared.with_mutex<TokenCache, ()>(token_cache, |mut c: TokenCache| -> () {
                 c.store(cache_key.clone(), token.clone())
             })
             Option.Some(out)
         }
         Option.None => {
             let after_ns: u64 = std.sys.Clock.now()
-            let relooked: Option<TokenItem> = std.sync.Mutex.with<TokenCache, Option<TokenItem>>(
+            let relooked: Option<TokenItem> = std.sync.Shared.with_mutex<TokenCache, Option<TokenItem>>(
                 token_cache,
                 |mut c: TokenCache| -> Option<TokenItem> { c.lookup(cache_key.clone()) },
             )

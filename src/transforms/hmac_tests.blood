@@ -267,7 +267,7 @@ test "hmac key cache resolves literal/file and fails closed on missing or bad en
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
         std.sys.Fs.write("/hex-key", std.bytes.of_str("616263\n"))?
         std.sys.Fs.write("/bad-key", std.bytes.of_str("zz"))?
-        let cache: std.sync.Mutex<PutCache> = std.sync.Mutex.new<PutCache>(PutCache.new())
+        let cache: std.sync.Shared<std.sync.Mutex<PutCache>> = std.sync.Shared.new_mutex<PutCache>(PutCache.new())
         let lit: HmacKey = HmacKey {
             encoding: KeyEncoding.Raw,
             source: KeySource.Literal { text: "abc" },
@@ -290,11 +290,14 @@ test "hmac key cache resolves literal/file and fails closed on missing or bad en
             source: KeySource.File { path: "/bad-key", ttl_ms: 86_400_000u64 },
         }
         assert resolve_hmac_key_cached(cache, "bad", bad) is Option.None
-        let inner: PutCache = std.sync.Mutex.into_inner<PutCache>(move cache)
-        inner.wipe()
-        assert inner.items.len() == 3u64
-        assert inner.items[1].value.len() == 0u64
-        assert !inner.items[1].has_value
+        std.sync.Shared.release_mutex_with<PutCache>(move cache, |move inner: PutCache| {
+            inner.wipe()
+            assert inner.items.len() == 2u64
+            assert inner.items[0].value.len() == 0u64
+            assert !inner.items[0].has_value
+            assert inner.items[1].value.len() == 0u64
+            assert !inner.items[1].has_value
+        })
     }
 }
 

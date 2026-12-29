@@ -1,0 +1,325 @@
+namespace heme_proxy;
+
+/// Cached vetted DNS answers. Reactor/frontend loops call `lookup` only; a dedicated background
+/// worker calls `next_job` + `resolve_blocking`, so no loop ever calls `std.sys.Dns.resolve`.
+pub const DNS_CACHE_TTL_MS: u64 = 60_000u64;
+pub const DNS_CACHE_STALE_MS: u64 = 300_000u64;
+
+@derive(std.Eq)
+pub struct DnsCacheEntry {
+    pub host: str
+    pub addrs: Vec<str>
+    pub resolved_at_ms: u64
+    pub expires_at_ms: u64
+}
+
+@derive(std.Eq)
+pub struct DnsFailure {
+    pub host: str
+    pub rejected: bool
+    pub until_ms: u64
+}
+
+pub struct DnsCacheState {
+    pub entries: Vec<DnsCacheEntry>
+    pub failures: Vec<DnsFailure>
+    pub jobs: Vec<str>
+    pub in_flight: Vec<str>
+}
+
+pub fn DnsCacheState.new() -> DnsCacheState {
+    DnsCacheState { entries: Vec.new(), failures: Vec.new(), jobs: Vec.new(), in_flight: Vec.new() }
+}
+
+@derive(std.Eq)
+pub enum DnsLookup {
+    Found { addrs: Vec<str> },
+    Pending,
+    Rejected,
+    Failed,
+}
+
+pub shareable service DnsCache {
+    /// Non-blocking lookup. Returns a cached vetted answer (possibly stale while refreshing),
+    /// queues a background lookup, or reports a cached rejection/failure.
+    fn lookup(host: str) -> DnsLookup;
+    /// Blocking resolution for the background worker and startup prewarm only.
+    fn resolve_blocking(host: str) -> Option<Vec<str>>;
+    /// Non-blocking take from the background lookup queue.
+    fn next_job() -> Option<str>;
+}
+
+priv fn dns_unbracket(host: str) -> str {
+    if host.len() > 2u64 && host.byte(0) == 91u8 && host.byte(host.len() - 1u64) == 93u8 {
+        return host[1u64..host.len() - 1u64].clone()
+    }
+    host.clone()
+}
+
+priv fn dns_key(host: str) -> str {
+    std.text.lower(dns_unbracket(host))
+}
+
+priv fn dns_literal(host: str, deny_cidrs: Vec<str>) -> Option<Vec<str>> {
+    let bare: str = dns_unbracket(host)
+    let Option.Some(norm) = normalize_ip_text(bare) else { return Option.None }
+    if !addr_allowed(norm, deny_cidrs) { return Option.None }
+    let out: Vec<str> = Vec.new()
+    out.push(norm)
+    Option.Some(out)
+}
+
+priv fn dns_resolve_vetted(host: str, deny_cidrs: Vec<str>) -> DnsLookup needs { std.sys.Dns } {
+    let bare: str = dns_unbracket(host)
+    match normalize_ip_text(bare) {
+        Option.Some(norm) => {
+            if !addr_allowed(norm, deny_cidrs) { return DnsLookup.Rejected }
+            let lit: Vec<str> = Vec.new()
+            lit.push(norm)
+            return DnsLookup.Found { addrs: lit }
+        }
+        Option.None => {}
+    }
+    let raw: Vec<str> = try {
+        std.sys.Dns.resolve(bare)?
+    } catch {
+        _ => return DnsLookup.Failed,
+    }
+    let vetted: Vec<str> = Vec.new()
+    for i in 0..raw.len() {
+        let Option.Some(norm) = normalize_ip_text(raw[i]) else { return DnsLookup.Failed }
+        if !addr_allowed(norm, deny_cidrs.clone()) { return DnsLookup.Rejected }
+        vetted.push(norm)
+    }
+    if vetted.len() == 0u64 { return DnsLookup.Failed }
+    DnsLookup.Found { addrs: vetted }
+}
+
+priv fn dns_queue_job(mut st: DnsCacheState, key: str) {
+    if st.jobs.contains(key.clone()) || st.in_flight.contains(key.clone()) { return }
+    st.jobs.push(key.clone())
+}
+
+priv fn dns_cache_lookup(
+    state: std.sync.Shared<std.sync.Mutex<DnsCacheState>>,
+    deny_cidrs: Vec<str>,
+    host: str,
+) -> DnsLookup needs { std.sys.Clock } {
+    match dns_literal(host, deny_cidrs.clone()) {
+        Option.Some(lit) => return DnsLookup.Found { addrs: lit },
+        Option.None => {}
+    }
+    let bare: str = dns_unbracket(host)
+    if normalize_ip_text(bare) is Option.Some { return DnsLookup.Rejected }
+    let key: str = dns_key(host)
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    std.sync.Shared.with_mutex<DnsCacheState, DnsLookup>(state, |mut st: DnsCacheState| -> DnsLookup {
+        for i in 0..st.entries.len() {
+            if st.entries[i].host == key {
+                let expires: u64 = st.entries[i].expires_at_ms
+                let stale_until: u64 = expires.saturating_add(DNS_CACHE_STALE_MS)
+                if now_ms > stale_until {
+                    dns_queue_job(mut st, key.clone())
+                    return DnsLookup.Pending
+                }
+                if now_ms >= expires { dns_queue_job(mut st, key.clone()) }
+                return DnsLookup.Found { addrs: st.entries[i].addrs.clone() }
+            }
+        }
+        for i in 0..st.failures.len() {
+            if st.failures[i].host == key {
+                if now_ms < st.failures[i].until_ms {
+                    return if st.failures[i].rejected { DnsLookup.Rejected } else { DnsLookup.Failed }
+                }
+                let _ = st.failures.try_remove(i)
+                break
+            }
+        }
+        dns_queue_job(mut st, key.clone())
+        DnsLookup.Pending
+    })
+}
+
+priv fn dns_remove_name(mut v: Vec<str>, key: str) {
+    let idx: u64 = 0u64
+    let found: bool = false
+    for i in 0..v.len() {
+        if v[i] == key { idx = i; found = true; break }
+    }
+    if found { let _ = v.try_remove(idx) }
+}
+
+priv fn dns_cache_resolve_blocking(
+    state: std.sync.Shared<std.sync.Mutex<DnsCacheState>>,
+    deny_cidrs: Vec<str>,
+    host: str,
+) -> Option<Vec<str>> needs { std.sys.Dns, std.sys.Clock } {
+    let key: str = dns_key(host)
+    let resolved: DnsLookup = dns_resolve_vetted(host, deny_cidrs)
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let out: Option<Vec<str>> = match resolved {
+        DnsLookup.Found { addrs } => Option.Some(addrs.clone()),
+        _ => Option.None,
+    }
+    std.sync.Shared.with_mutex<DnsCacheState, ()>(state, |mut st: DnsCacheState| -> () {
+        dns_remove_name(mut st.jobs, key.clone())
+        dns_remove_name(mut st.in_flight, key.clone())
+        match resolved {
+            DnsLookup.Found { addrs } => {
+                let entry: DnsCacheEntry = DnsCacheEntry {
+                    host: key.clone(),
+                    addrs: addrs.clone(),
+                    resolved_at_ms: now_ms,
+                    expires_at_ms: now_ms.saturating_add(DNS_CACHE_TTL_MS),
+                }
+                let eidx: u64 = 0u64
+                let efound: bool = false
+                for i in 0..st.entries.len() {
+                    if st.entries[i].host == key { eidx = i; efound = true; break }
+                }
+                if efound {
+                    st.entries[eidx] = entry
+                } else {
+                    st.entries.push(entry)
+                }
+            }
+            other => {
+                let rejected: bool = other is DnsLookup.Rejected
+                let failure: DnsFailure = DnsFailure {
+                    host: key.clone(),
+                    rejected,
+                    until_ms: now_ms.saturating_add(5_000u64),
+                }
+                let fidx: u64 = 0u64
+                let ffound: bool = false
+                for i in 0..st.failures.len() {
+                    if st.failures[i].host == key { fidx = i; ffound = true; break }
+                }
+                if ffound {
+                    st.failures[fidx] = failure
+                } else {
+                    st.failures.push(failure)
+                }
+            }
+        }
+    })
+    out
+}
+
+priv fn dns_cache_next_job(state: std.sync.Shared<std.sync.Mutex<DnsCacheState>>) -> Option<str> {
+    std.sync.Shared.with_mutex<DnsCacheState, Option<str>>(state, |mut st: DnsCacheState| -> Option<str> {
+        if st.jobs.len() == 0u64 { return Option.None }
+        let key: str = st.jobs[0].clone()
+        let _ = st.jobs.try_remove(0u64)
+        if !st.in_flight.contains(key.clone()) { st.in_flight.push(key.clone()) }
+        Option.Some(key)
+    })
+}
+
+priv fn dns_cache_state_new() -> std.sync.Shared<std.sync.Mutex<DnsCacheState>> {
+    std.sync.Shared.new_mutex<DnsCacheState>(DnsCacheState.new())
+}
+
+priv fn dns_cache_state_release(move state: std.sync.Shared<std.sync.Mutex<DnsCacheState>>) {
+    std.sync.Shared.release_mutex<DnsCacheState>(move state)
+}
+
+pub layer DnsCacheLive(deny_cidrs: Vec<str>): DnsCache needs { std.sys.Dns, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<DnsCacheState>> = dns_cache_state_new()
+    defer dns_cache_state_release(move state)
+
+    fn lookup(host: str) -> DnsLookup {
+        dns_cache_lookup(state, deny_cidrs, host)
+    }
+    fn resolve_blocking(host: str) -> Option<Vec<str>> {
+        dns_cache_resolve_blocking(state, deny_cidrs, host)
+    }
+    fn next_job() -> Option<str> {
+        dns_cache_next_job(state)
+    }
+}
+
+/// Background DNS worker: resolves queued hosts directly (blocking only this worker task).
+pub fn dns_cache_worker() -> u8 needs { DnsCache, std.sys.Dns, std.sys.Clock } {
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        let job: Option<str> = DnsCache.next_job()
+        match job {
+            Option.Some(host) => { let _ = DnsCache.resolve_blocking(host) },
+            Option.None => std.sys.Clock.sleep(std.time.millis(5)),
+        }
+    }
+    0u8
+}
+
+/// Startup prewarm: resolves concrete configured host literals outside event loops.
+pub fn prewarm_config_hosts(cfg: Config) needs { DnsCache, std.sys.Dns, std.sys.Clock } {
+    for i in 0..cfg.gate.rules.len() {
+        match cfg.gate.rules[i].matcher.host {
+            HostPat.Literal { host } => { let _ = DnsCache.resolve_blocking(host) },
+            _ => {}
+        }
+    }
+    for i in 0..cfg.auths.len() {
+        match cfg.auths[i].matcher.host {
+            HostPat.Literal { host } => { let _ = DnsCache.resolve_blocking(host) },
+            _ => {}
+        }
+        match cfg.auths[i].attach {
+            Attach.Put { put } => match put.value {
+                .OAuth2 { token_endpoint, .. } => {
+                    match url_host(token_endpoint) {
+                        Option.Some(host) => { let _ = DnsCache.resolve_blocking(host) },
+                        Option.None => {}
+                    }
+                },
+                .Gcp { .. } => {
+                    let _ = DnsCache.resolve_blocking("oauth2.googleapis.com")
+                },
+                _ => {}
+            },
+            Attach.AwsSigV4 { creds } => match creds {
+                AwsCreds.Sso { config } => {
+                    match url_host(aws_oidc_url(config.clone())) {
+                        Option.Some(host) => { let _ = DnsCache.resolve_blocking(host) },
+                        Option.None => {}
+                    }
+                    match url_host(aws_portal_url(config)) {
+                        Option.Some(host) => { let _ = DnsCache.resolve_blocking(host) },
+                        Option.None => {}
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+priv fn url_host(url: str) -> Option<str> {
+    let after_scheme: str = if std.text.starts_with(url, "https://") {
+        url[8u64..url.len()].clone()
+    } else if std.text.starts_with(url, "http://") {
+        url[7u64..url.len()].clone()
+    } else {
+        return Option.None
+    }
+    let end_slash: Option<u64> = try {
+        Option.Some(std.text.find_from(after_scheme, "/", 0u64)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    let authority: str = match end_slash {
+        Option.Some(at) => after_scheme[0u64..at].clone(),
+        Option.None => after_scheme.clone(),
+    }
+    let colon: Option<u64> = try {
+        Option.Some(std.text.find_from(authority, ":", 0u64)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    let host: str = match colon {
+        Option.Some(at) => authority[0u64..at].clone(),
+        Option.None => authority.clone(),
+    }
+    if host.len() == 0u64 { Option.None } else { Option.Some(host) }
+}

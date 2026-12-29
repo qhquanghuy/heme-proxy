@@ -53,6 +53,13 @@ priv linear enum LoopConn {
         host: str
         start_ms: u64
     }
+    RawResolving {
+        client: std.os.Fd
+        rx: std.bytes.Bytes
+        deadline_ms: u64
+        host: str
+        start_ms: u64
+    }
     RawRelay {
         client: std.os.Fd
         up: std.os.Fd
@@ -234,6 +241,13 @@ priv fn apply_loop_interest(
             loop_timer_set_ms(mut timers, slot, Option.Some(deadline_ms))
             LoopConn.RawConnecting { client, up, to_up, deadline_ms, host, start_ms }
         }
+        LoopConn.RawResolving { client, rx, deadline_ms, host, start_ms } => {
+            sync_loop_fd(mut poller, client.borrow(), ctok, std.sys.Interest.empty(), mut client_reg, mut client_want, slot)
+            up_reg[slot] = false
+            up_want[slot] = std.sys.Interest.empty()
+            loop_timer_set_ms(mut timers, slot, Option.Some(https_now_ms().saturating_add(10u64)))
+            LoopConn.RawResolving { client, rx, deadline_ms, host, start_ms }
+        }
         LoopConn.RawRelay {
             client,
             up,
@@ -277,32 +291,34 @@ priv fn apply_loop_interest(
     }
 }
 
-priv fn finish_raw_audit(host: str, start_ms: u64) needs { std.sys.Clock, std.sys.Stdio } {
+priv fn finish_raw_audit(audit: std.sync.Channel<str>, host: str, start_ms: u64) needs { std.sys.Clock } {
     let duration_ms: u64 = https_now_ms().saturating_sub(start_ms)
-    let _ = write_passthrough_entry(host, duration_ms)
+    let _ = enqueue_passthrough_entry(audit, host, duration_ms)
 }
 
 priv fn close_raw_pair(
+    audit: std.sync.Channel<str>,
     move client: std.os.Fd,
     move up: std.os.Fd,
     host: str,
     start_ms: u64,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) needs { std.sys.Net, std.sys.Clock } {
     std.sys.Net.close_quiet(move client)
     std.sys.Net.close_quiet(move up)
-    finish_raw_audit(host, start_ms)
+    finish_raw_audit(audit, host, start_ms)
 }
 
 priv fn close_raw_client(
+    audit: std.sync.Channel<str>,
     move client: std.os.Fd,
     host: str,
     start_ms: u64,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) needs { std.sys.Net, std.sys.Clock } {
     std.sys.Net.close_quiet(move client)
-    finish_raw_audit(host, start_ms)
+    finish_raw_audit(audit, host, start_ms)
 }
 
-priv fn close_loop_conn(move c: LoopConn) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+priv fn close_loop_conn(audit: std.sync.Channel<str>, move c: LoopConn) needs { std.sys.Net, std.sys.Clock } {
     match move c {
         LoopConn.Sni { fd, .. } => std.sys.Net.close_quiet(move fd),
         LoopConn.Handshake { fd, hs, .. } => {
@@ -319,10 +335,13 @@ priv fn close_loop_conn(move c: LoopConn) needs { std.sys.Net, std.sys.Clock, st
         }
         LoopConn.Closing { closing } => closing.close(),
         LoopConn.RawConnecting { client, up, host, start_ms, .. } => {
-            close_raw_pair(move client, move up, host, start_ms)
+            close_raw_pair(audit, move client, move up, host, start_ms)
+        }
+        LoopConn.RawResolving { client, host, start_ms, .. } => {
+            close_raw_client(audit, move client, host, start_ms)
         }
         LoopConn.RawRelay { client, up, host, start_ms, .. } => {
-            close_raw_pair(move client, move up, host, start_ms)
+            close_raw_pair(audit, move client, move up, host, start_ms)
         }
     }
 }
@@ -496,6 +515,7 @@ priv fn drive_relay(
 }
 
 priv fn drive_raw_relay(
+    audit: std.sync.Channel<str>,
     move client: std.os.Fd,
     move up: std.os.Fd,
     move to_up: std.bytes.Bytes,
@@ -508,7 +528,7 @@ priv fn drive_raw_relay(
     up_shutdown0: bool,
     host: str,
     start_ms: u64,
-) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock } {
     let to_up_at: u64 = to_up_at0
     let to_client_at: u64 = to_client_at0
     let client_closed: bool = client_closed0
@@ -527,7 +547,7 @@ priv fn drive_raw_relay(
                 RelayOp.Progress => progressed = true,
                 RelayOp.Blocked => {}
                 RelayOp.Failed => {
-                    close_raw_pair(move client, move up, host.clone(), start_ms)
+                    close_raw_pair(audit, move client, move up, host.clone(), start_ms)
                     break Option.None
                 }
             }
@@ -587,7 +607,7 @@ priv fn drive_raw_relay(
                 RelayOp.Progress => progressed = true,
                 RelayOp.Blocked => {}
                 RelayOp.Failed => {
-                    close_raw_pair(move client, move up, host.clone(), start_ms)
+                    close_raw_pair(audit, move client, move up, host.clone(), start_ms)
                     break Option.None
                 }
             }
@@ -623,7 +643,7 @@ priv fn drive_raw_relay(
             to_up.is_empty(),
             to_client.is_empty(),
         ) {
-            close_raw_pair(move client, move up, host.clone(), start_ms)
+            close_raw_pair(audit, move client, move up, host.clone(), start_ms)
             break Option.None
         }
         if progressed { continue }
@@ -645,16 +665,7 @@ priv fn drive_raw_relay(
     outcome
 }
 
-priv fn passthrough_dial_addr(
-    host: str,
-    deny_cidrs: Vec<str>,
-) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
-    let addrs: Vec<str> = resolve_for_check(host) catch {
-        UpstreamError { .. } => return Option.None,
-    }
-    if !addrs_allowed(addrs.clone(), deny_cidrs) {
-        return Option.None
-    }
+priv fn passthrough_dial_addr(addrs: Vec<str>) -> Option<std.sys.SocketAddr> {
     let v4: Option<std.sys.Ipv4Addr> = Option.None
     let v6: Option<std.sys.Ipv6Addr> = Option.None
     for i in 0..addrs.len() {
@@ -675,7 +686,62 @@ priv fn passthrough_dial_addr(
     }
 }
 
+priv fn passthrough_connect(
+    audit: std.sync.Channel<str>,
+    move fd: std.os.Fd,
+    move rx: std.bytes.Bytes,
+    name: str,
+    started_ms: u64,
+    deadline_ms: u64,
+    addrs: Vec<str>,
+) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock } {
+    let Option.Some(addr) = passthrough_dial_addr(addrs) else {
+        close_raw_client(audit, move fd, name, started_ms)
+        return Option.None
+    }
+    let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.connect_start(addr)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match started {
+        Result.Err(_) => {
+            close_raw_client(audit, move fd, name, started_ms)
+            Option.None
+        }
+        Result.Ok(v) => match move v {
+            std.os.TcpConnectStart.Connected { fd: up } => {
+                let to_client: std.bytes.Bytes = std.bytes.Bytes.new()
+                drive_raw_relay(
+                    audit,
+                    move fd,
+                    move up,
+                    move rx,
+                    0u64,
+                    move to_client,
+                    0u64,
+                    false,
+                    false,
+                    false,
+                    false,
+                    name,
+                    started_ms,
+                )
+            }
+            std.os.TcpConnectStart.InProgress { fd: up } => Option.Some(LoopConn.RawConnecting {
+                client: move fd,
+                up: move up,
+                to_up: move rx,
+                deadline_ms,
+                host: name.clone(),
+                start_ms: started_ms,
+            }),
+        },
+    }
+}
+
 priv fn process_raw_connecting(
+    audit: std.sync.Channel<str>,
     move client: std.os.Fd,
     move up: std.os.Fd,
     move to_up: std.bytes.Bytes,
@@ -683,9 +749,9 @@ priv fn process_raw_connecting(
     move host: str,
     start_ms: u64,
     ev: LoopEvent,
-) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock } {
     if https_now_ms() >= deadline_ms {
-        close_raw_pair(move client, move up, host, start_ms)
+        close_raw_pair(audit, move client, move up, host, start_ms)
         return Option.None
     }
     if ev.from_client || !(ev.writable || ev.end) {
@@ -701,6 +767,7 @@ priv fn process_raw_connecting(
         Result.Ok(_) => {
             let to_client: std.bytes.Bytes = std.bytes.Bytes.new()
             return drive_raw_relay(
+                audit,
                 move client,
                 move up,
                 move to_up,
@@ -719,7 +786,7 @@ priv fn process_raw_connecting(
             if is_retryable_io(err) {
                 return Option.Some(LoopConn.RawConnecting { client, up, to_up, deadline_ms, host, start_ms })
             }
-            close_raw_pair(move client, move up, host, start_ms)
+            close_raw_pair(audit, move client, move up, host, start_ms)
             return Option.None
         }
     }
@@ -868,6 +935,7 @@ priv fn process_handshake(
 }
 
 priv fn process_sni(
+    audit: std.sync.Channel<str>,
     move fd: std.os.Fd,
     move rx_in: std.bytes.Bytes,
     deadline_ms: u64,
@@ -878,7 +946,7 @@ priv fn process_sni(
     ca_key: [u8; 32],
     validity: tls.CertValidity,
     leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
-) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+) -> Option<LoopConn> needs { DnsCache, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let rx: std.bytes.Bytes = move rx_in
     if https_now_ms() >= deadline_ms {
         std.sys.Net.close_quiet(move fd)
@@ -923,50 +991,23 @@ priv fn process_sni(
     }
     match gate_passthrough_rule(cfg.gate, name) {
         Option.Some(_) => {
-            let addr_opt: Option<std.sys.SocketAddr> = passthrough_dial_addr(name.clone(), cfg.proxy.upstream_deny_cidrs.clone())
-            let Option.Some(addr) = addr_opt else {
-                close_raw_client(move fd, name, started_ms)
-                return Option.None
-            }
-            let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
-                Result.Ok(std.sys.Net.connect_start(addr)?)
-            } catch {
-                err => Result.Err(err)
-            }
-            match started {
-                Result.Err(_) => {
-                    close_raw_client(move fd, name, started_ms)
+            match DnsCache.lookup(name) {
+                DnsLookup.Found { addrs } => {
+                    return passthrough_connect(audit, move fd, move rx, name, started_ms, deadline_ms, addrs)
+                }
+                DnsLookup.Pending => {
+                    return Option.Some(LoopConn.RawResolving {
+                        client: move fd,
+                        rx: move rx,
+                        deadline_ms,
+                        host: name,
+                        start_ms: started_ms,
+                    })
+                }
+                DnsLookup.Rejected | DnsLookup.Failed => {
+                    close_raw_client(audit, move fd, name, started_ms)
                     return Option.None
                 }
-                Result.Ok(v) => match move v {
-                    std.os.TcpConnectStart.Connected { fd: up } => {
-                        let to_client: std.bytes.Bytes = std.bytes.Bytes.new()
-                        return drive_raw_relay(
-                            move fd,
-                            move up,
-                            move rx,
-                            0u64,
-                            move to_client,
-                            0u64,
-                            false,
-                            false,
-                            false,
-                            false,
-                            name,
-                            started_ms,
-                        )
-                    }
-                    std.os.TcpConnectStart.InProgress { fd: up } => {
-                        return Option.Some(LoopConn.RawConnecting {
-                            client: move fd,
-                            up: move up,
-                            to_up: move rx,
-                            deadline_ms,
-                            host: name,
-                            start_ms: started_ms,
-                        })
-                    }
-                },
             }
         }
         Option.None => {}
@@ -975,6 +1016,8 @@ priv fn process_sni(
         std.sys.Net.close_quiet(move fd)
         return Option.None
     }
+    // Warm the async DNS cache while TLS terminates; never blocks the worker loop.
+    let _ = DnsCache.lookup(name)
     let now_ms: u64 = https_now_ms()
     let cached_leaf: Option<GeneratedLeaf> = std.sync.Shared.with_mutex<LeafCache, Option<GeneratedLeaf>>(
         leaf_cache,
@@ -1103,7 +1146,36 @@ priv fn process_closing(
     }
 }
 
+priv fn process_raw_resolving(
+    audit: std.sync.Channel<str>,
+    move client: std.os.Fd,
+    move rx: std.bytes.Bytes,
+    deadline_ms: u64,
+    move host: str,
+    start_ms: u64,
+) -> Option<LoopConn> needs { DnsCache, std.sys.Net, std.sys.Clock } {
+    if https_now_ms() >= deadline_ms {
+        close_raw_client(audit, move client, host, start_ms)
+        return Option.None
+    }
+    match DnsCache.lookup(host) {
+        DnsLookup.Found { addrs } => passthrough_connect(audit, move client, move rx, host, start_ms, deadline_ms, addrs),
+        DnsLookup.Pending => Option.Some(LoopConn.RawResolving {
+            client: move client,
+            rx: move rx,
+            deadline_ms,
+            host: move host,
+            start_ms,
+        }),
+        DnsLookup.Rejected | DnsLookup.Failed => {
+            close_raw_client(audit, move client, host, start_ms)
+            Option.None
+        }
+    }
+}
+
 priv fn process_loop_conn(
+    audit: std.sync.Channel<str>,
     move c: LoopConn,
     ev: LoopEvent,
     cfg: Config,
@@ -1112,9 +1184,10 @@ priv fn process_loop_conn(
     ca_key: [u8; 32],
     validity: tls.CertValidity,
     leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
-) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+) -> Option<LoopConn> needs { DnsCache, std.sys.Net, std.sys.Clock, std.sys.Random } {
     match move c {
         LoopConn.Sni { fd, rx, deadline_ms, started_ms } => process_sni(
+            audit,
             move fd,
             move rx,
             deadline_ms,
@@ -1161,8 +1234,11 @@ priv fn process_loop_conn(
             up_shutdown,
         ),
         LoopConn.Closing { closing } => process_closing(move closing, ev),
+        LoopConn.RawResolving { client, rx, deadline_ms, host, start_ms } => {
+            process_raw_resolving(audit, move client, move rx, deadline_ms, move host, start_ms)
+        }
         LoopConn.RawConnecting { client, up, to_up, deadline_ms, host, start_ms } => {
-            process_raw_connecting(move client, move up, move to_up, deadline_ms, move host, start_ms, ev)
+            process_raw_connecting(audit, move client, move up, move to_up, deadline_ms, move host, start_ms, ev)
         }
         LoopConn.RawRelay {
             client,
@@ -1178,6 +1254,7 @@ priv fn process_loop_conn(
             host,
             start_ms,
         } => drive_raw_relay(
+            audit,
             move client,
             move up,
             move to_up,
@@ -1195,6 +1272,7 @@ priv fn process_loop_conn(
 }
 
 priv fn adopt_loop_conn(
+    audit: std.sync.Channel<str>,
     move fd: std.os.Fd,
     max_connections: u64,
     mut conns: Vec<Option<LoopConn>>,
@@ -1206,7 +1284,7 @@ priv fn adopt_loop_conn(
     mut up_want: Vec<std.sys.Interest>,
     mut timers: std.sys.TimerHeap,
     mut poller: std.sys.Poller,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let active: u64 = std.u64.saturating_sub(conns.len_linear(), free.len())
     if !connection_admitted(active, max_connections) {
         std.sys.Net.close_quiet(move fd)
@@ -1240,7 +1318,7 @@ priv fn adopt_loop_conn(
     let old = std.mem.replace<Option<LoopConn>>(mut conns[slot], Option.Some(move state))
     match move old {
         Option.None => {}
-        Option.Some(old_conn) => close_loop_conn(move old_conn),
+        Option.Some(old_conn) => close_loop_conn(audit, move old_conn),
     }
     let tok: std.sys.Token = loop_token(slot, gen, 0u64)
     let registered: bool = try {
@@ -1262,7 +1340,7 @@ priv fn adopt_loop_conn(
         let taken = std.mem.replace<Option<LoopConn>>(mut conns[slot], Option.None)
         match move taken {
             Option.None => {}
-            Option.Some(dead) => close_loop_conn(move dead),
+            Option.Some(dead) => close_loop_conn(audit, move dead),
         }
         gens[slot] = loop_next_gen(gen)
         client_reg[slot] = false
@@ -1288,7 +1366,8 @@ pub fn https_loop_worker(
     ca_key: [u8; 32],
     validity: tls.CertValidity,
     leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
-) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio } {
+    audit: std.sync.Channel<str>,
+) -> u8 needs { DnsCache, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let poller: std.sys.Poller = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => return 1u8,
     }
@@ -1324,6 +1403,7 @@ pub fn https_loop_worker(
         loop {
             match job_ch.try_recv() {
                 Result.Ok(job_fd) => adopt_loop_conn(
+                    audit,
                     move job_fd,
                     cfg.proxy.max_connections_per_worker,
                     mut conns,
@@ -1354,14 +1434,61 @@ pub fn https_loop_worker(
                         let taken = std.mem.replace<Option<LoopConn>>(mut conns[tslot], Option.None)
                         match move taken {
                             Option.None => {}
-                            Option.Some(dead) => close_loop_conn(move dead),
+                            Option.Some(conn) => {
+                                match move conn {
+                                    LoopConn.RawResolving { client, rx, deadline_ms, host, start_ms } => {
+                                        let processed: Option<LoopConn> = process_raw_resolving(
+                                            audit,
+                                            move client,
+                                            move rx,
+                                            deadline_ms,
+                                            move host,
+                                            start_ms,
+                                        )
+                                        match processed {
+                                            Option.None => {
+                                                client_reg[tslot] = false
+                                                client_want[tslot] = std.sys.Interest.empty()
+                                                up_reg[tslot] = false
+                                                up_want[tslot] = std.sys.Interest.empty()
+                                                timers.set(tslot, Option.None)
+                                                gens[tslot] = loop_next_gen(gens[tslot])
+                                                free.push(tslot)
+                                            }
+                                            Option.Some(next) => {
+                                                let gen: u32 = gens[tslot]
+                                                let synced: LoopConn = apply_loop_interest(
+                                                    move next,
+                                                    tslot,
+                                                    gen,
+                                                    cfg.proxy.relay_idle_timeout_ms,
+                                                    mut poller,
+                                                    mut client_reg,
+                                                    mut client_want,
+                                                    mut up_reg,
+                                                    mut up_want,
+                                                    mut timers,
+                                                )
+                                                let old = std.mem.replace<Option<LoopConn>>(mut conns[tslot], Option.Some(move synced))
+                                                match move old {
+                                                    Option.None => {}
+                                                    Option.Some(old_conn) => close_loop_conn(audit, move old_conn),
+                                                }
+                                            }
+                                        }
+                                    }
+                                    dead => {
+                                        close_loop_conn(audit, move dead)
+                                        client_reg[tslot] = false
+                                        client_want[tslot] = std.sys.Interest.empty()
+                                        up_reg[tslot] = false
+                                        up_want[tslot] = std.sys.Interest.empty()
+                                        gens[tslot] = loop_next_gen(gens[tslot])
+                                        free.push(tslot)
+                                    }
+                                }
+                            }
                         }
-                        client_reg[tslot] = false
-                        client_want[tslot] = std.sys.Interest.empty()
-                        up_reg[tslot] = false
-                        up_want[tslot] = std.sys.Interest.empty()
-                        gens[tslot] = loop_next_gen(gens[tslot])
-                        free.push(tslot)
                     }
                     continue
                 }
@@ -1384,6 +1511,7 @@ pub fn https_loop_worker(
                         end: ev.hangup || ev.error,
                     }
                     let processed: Option<LoopConn> = process_loop_conn(
+                        audit,
                         move conn,
                         lev,
                         cfg,
@@ -1419,7 +1547,7 @@ pub fn https_loop_worker(
                             let old = std.mem.replace<Option<LoopConn>>(mut conns[slot], Option.Some(move synced))
                             match move old {
                                 Option.None => {}
-                                Option.Some(old_conn) => close_loop_conn(move old_conn),
+                                Option.Some(old_conn) => close_loop_conn(audit, move old_conn),
                             }
                         }
                     }
@@ -1430,7 +1558,7 @@ pub fn https_loop_worker(
     Vec.drain_with<Option<LoopConn>>(move conns, |move item: Option<LoopConn>| {
         match move item {
             Option.None => {}
-            Option.Some(c) => close_loop_conn(move c),
+            Option.Some(c) => close_loop_conn(audit, move c),
         }
     })
     let _ = try std.sys.Poll.close(mut poller)

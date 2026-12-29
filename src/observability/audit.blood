@@ -82,6 +82,62 @@ pub fn format_passthrough_entry(host: str, duration_ms: u64) -> str {
     std.json.encode<AuditEntry>(entry)
 }
 
+/// Non-blocking audit enqueue for event-loop callers; a background writer drains the channel.
+pub fn enqueue_entry(
+    audit: std.sync.Channel<str>,
+    host: str,
+    method: str,
+    path: str,
+    trace: AuditTrace,
+    status_code: u16,
+    duration_ms: u64,
+    rejected_by: str,
+) -> bool {
+    let line: str = format_entry(host, method, path, trace, status_code, duration_ms, rejected_by)
+    let text: str = "${line}\n"
+    match std.sync.Channel.try_send(audit, move text) {
+        Result.Ok(_) => true,
+        Result.Err(err) => match move err {
+            .Full { item: _ } | .Closed { item: _ } => false,
+        },
+    }
+}
+
+pub fn enqueue_passthrough_entry(
+    audit: std.sync.Channel<str>,
+    host: str,
+    duration_ms: u64,
+) -> bool {
+    let line: str = format_passthrough_entry(host, duration_ms)
+    let text: str = "${line}\n"
+    match std.sync.Channel.try_send(audit, move text) {
+        Result.Ok(_) => true,
+        Result.Err(err) => match move err {
+            .Full { item: _ } | .Closed { item: _ } => false,
+        },
+    }
+}
+
+/// Background audit writer; the only place proxy traffic touches stdout.
+pub fn audit_writer(audit: std.sync.Channel<str>) -> u8 needs { std.sys.Stdio } {
+    loop {
+        let line: str = try {
+            std.sync.Channel.recv(audit)?
+        } catch {
+            std.sync.ChannelClosed { .. } => break,
+        }
+        let bytes: Vec<u8> = std.bytes.of_str(line)
+        let ok: bool = try {
+            std.sys.Stdio.write_out(bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = ok
+    }
+    0u8
+}
+
 /// Edge writer for a closed passthrough connection (host, action, duration only).
 pub fn write_passthrough_entry(host: str, duration_ms: u64) -> bool needs { std.sys.Stdio } {
     let line: str = format_passthrough_entry(host, duration_ms)

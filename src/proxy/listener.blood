@@ -126,12 +126,13 @@ struct PendingAudit {
 
 priv fn finish_pipe_audit(
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+    audit: std.sync.Channel<str>,
     item: PendingAudit,
     status: u16,
     rejected_by: str,
-) needs { std.sys.Clock, std.sys.Stdio } {
+) needs { std.sys.Clock } {
     let duration_ms: u64 = (std.sys.Clock.now() / 1_000_000u64).saturating_sub(item.start_ms)
-    let _ = write_entry(item.host, item.method, item.path, item.trace, status, duration_ms, rejected_by)
+    let _ = enqueue_entry(audit, item.host, item.method, item.path, item.trace, status, duration_ms, rejected_by)
     if rejected_by.len() > 0u64 {
         bump_metrics(metrics, true)
     }
@@ -149,27 +150,30 @@ priv fn bump_metrics(
     })
 }
 
-priv fn release_caches(
-    move put_cache: std.sync.Mutex<PutCache>,
-    move token_cache: std.sync.Mutex<TokenCache>,
-    move aws_cache: std.sync.Mutex<AwsCredsCache>,
+pub fn release_caches(
+    move put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+    move token_cache: std.sync.Shared<std.sync.Mutex<TokenCache>>,
+    move aws_cache: std.sync.Shared<std.sync.Mutex<AwsCredsCache>>,
 ) {
-    let put: PutCache = std.sync.Mutex.into_inner<PutCache>(move put_cache)
-    put.wipe()
-    let tokens: TokenCache = std.sync.Mutex.into_inner<TokenCache>(move token_cache)
-    tokens.wipe()
-    let aws: AwsCredsCache = std.sync.Mutex.into_inner<AwsCredsCache>(move aws_cache)
-    aws.wipe()
+    std.sync.Shared.release_mutex_with<PutCache>(move put_cache, |move put: PutCache| {
+        put.wipe()
+    })
+    std.sync.Shared.release_mutex_with<TokenCache>(move token_cache, |move tokens: TokenCache| {
+        tokens.wipe()
+    })
+    std.sync.Shared.release_mutex_with<AwsCredsCache>(move aws_cache, |move aws: AwsCredsCache| {
+        aws.wipe()
+    })
 }
 
 priv fn run_auth_chain(
     cfg: Config,
-    put_cache: std.sync.Mutex<PutCache>,
-    token_cache: std.sync.Mutex<TokenCache>,
-    aws_cache: std.sync.Mutex<AwsCredsCache>,
+    put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+    token_cache: std.sync.Shared<std.sync.Mutex<TokenCache>>,
+    aws_cache: std.sync.Shared<std.sync.Mutex<AwsCredsCache>>,
     move req: Req,
     mut trace: AuditTrace,
-) -> (Req, Outcome) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> (Req, Outcome) needs { std.sys.Clock } {
     let key_id: Option<str> = incoming_sigv4_access_key(req.headers.clone())
     let current: Req = req
     let outcome: Outcome = Outcome.Continue
@@ -182,7 +186,7 @@ priv fn run_auth_chain(
         match entry.attach {
             .AwsSigV4 { creds } => {
                 let sso_cfg: AwsSsoConfig = aws_creds_sso_config(creds)
-                let resolved: Option<AwsCredentials> = prepare_aws_credentials_cached(aws_cache, sso_cfg)
+                let resolved: Option<AwsCredentials> = peek_aws_credentials_cached(aws_cache, sso_cfg)
                 let (next, res): (Req, Outcome) = apply_aws_sigv4(
                     resolved,
                     std.sys.Clock.wall(),
@@ -206,14 +210,9 @@ priv fn run_auth_chain(
                     _ => false,
                 }
                 let resolved: Option<str> = if is_token_source {
-                    resolve_put_token_cached(token_cache, put_cache, entry.name.clone(), put.value.clone())
+                    peek_put_token_cached(token_cache, entry.name.clone())
                 } else {
-                    std.sync.Mutex.with<PutCache, Option<str>>(
-                        put_cache,
-                        |mut c: PutCache| -> Option<str> {
-                            c.resolve(entry.name.clone(), put.value.clone())
-                        },
-                    )
+                    peek_put_value(put_cache, entry.name.clone(), put.value.clone())
                 }
                 match resolved {
                     Option.Some(value) => {
@@ -248,7 +247,7 @@ priv fn run_auth_chain(
                 }
             }
             .Hmac { hmac } => {
-                let key_bytes: Option<Vec<u8>> = resolve_hmac_key_cached(
+                let key_bytes: Option<Vec<u8>> = peek_hmac_key_cached(
                     put_cache,
                     "${entry.name}|hmac_key",
                     hmac.key.clone(),
@@ -296,14 +295,15 @@ priv fn run_auth_chain(
 priv fn handle_proxy_request(
     cfg: Config,
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
-    put_cache: std.sync.Mutex<PutCache>,
-    token_cache: std.sync.Mutex<TokenCache>,
-    aws_cache: std.sync.Mutex<AwsCredsCache>,
-    pending: std.sync.Mutex<Map<u64, PendingAudit>>,
+    put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+    token_cache: std.sync.Shared<std.sync.Mutex<TokenCache>>,
+    aws_cache: std.sync.Shared<std.sync.Mutex<AwsCredsCache>>,
+    pending: std.sync.Shared<std.sync.Mutex<Map<u64, PendingAudit>>>,
+    audit: std.sync.Channel<str>,
     meta: http.RequestMeta,
     tls: bool,
     mut req: http.Request,
-) -> http.Outcome needs { http.Client, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> http.Outcome needs { DnsCache, std.sys.Clock } {
     let start_ms: u64 = std.sys.Clock.now() / 1_000_000u64
     let method: str = http.method_name(http.Request.method(req))
     let path: str = http.path(req.rx.view_of(), req.head)
@@ -311,7 +311,7 @@ priv fn handle_proxy_request(
     let parsed: Option<Req> = parse_proxy_request(req, tls)
     let Option.Some(proxy_req) = parsed else {
         let duration_ms: u64 = (std.sys.Clock.now() / 1_000_000u64).saturating_sub(start_ms)
-        let _ = write_entry("", method, path, trace, 400u16, duration_ms, "bad_host")
+        let _ = enqueue_entry(audit, "", method, path, trace, 400u16, duration_ms, "bad_host")
         bump_metrics(metrics, true)
         let response: http.Response = http.Response.text(400u16, "bad host\n")
         return http.Outcome.Reply(response)
@@ -334,7 +334,7 @@ priv fn handle_proxy_request(
             http.Response.text(status, "${reason}\n")
         }
         Outcome.Continue => {
-            let req_res: Result<http.ClientRequest, UpstreamError> = try build_upstream_request(out_req, cfg.proxy)
+            let req_res: Result<http.ClientRequest, UpstreamError> = try build_upstream_request_cached(out_req, cfg.proxy)
             match req_res {
                 Result.Ok(creq) => {
                     let item: PendingAudit = PendingAudit {
@@ -344,7 +344,7 @@ priv fn handle_proxy_request(
                         trace,
                         start_ms: std.sys.Clock.now() / 1_000_000u64,
                     }
-                    std.sync.Mutex.with<Map<u64, PendingAudit>, ()>(pending, |mut m: Map<u64, PendingAudit>| -> () {
+                    std.sync.Shared.with_mutex<Map<u64, PendingAudit>, ()>(pending, |mut m: Map<u64, PendingAudit>| -> () {
                         let _ = m.put(meta.request_id, item)
                     })
                     bump_metrics(metrics, false)
@@ -359,28 +359,26 @@ priv fn handle_proxy_request(
     }
     let status_code: u16 = response.status
     let duration_ms: u64 = (std.sys.Clock.now() / 1_000_000u64).saturating_sub(start_ms)
-    let _ = write_entry(out_req.host, out_req.method, out_req.path, trace, status_code, duration_ms, rejected_by)
+    let _ = enqueue_entry(audit, out_req.host, out_req.method, out_req.path, trace, status_code, duration_ms, rejected_by)
     bump_metrics(metrics, rejected_by.len() > 0u64)
     http.Outcome.Reply(response)
 }
 
-priv fn release_pending(move pending: std.sync.Mutex<Map<u64, PendingAudit>>) {
-    let _ = std.sync.Mutex.into_inner<Map<u64, PendingAudit>>(move pending)
+pub fn release_pending(move pending: std.sync.Shared<std.sync.Mutex<Map<u64, PendingAudit>>>) {
+    std.sync.Shared.release_mutex<Map<u64, PendingAudit>>(move pending)
 }
 
 /// Catch-all reverse proxy exchange used by both the HTTP and HTTPS listeners.
 pub layer ProxyExchange(
     cfg: Config,
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+    put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+    token_cache: std.sync.Shared<std.sync.Mutex<TokenCache>>,
+    aws_cache: std.sync.Shared<std.sync.Mutex<AwsCredsCache>>,
+    pending: std.sync.Shared<std.sync.Mutex<Map<u64, PendingAudit>>>,
+    audit: std.sync.Channel<str>,
     tls: bool,
-): http.Exchange needs { http.Client, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let put_cache: std.sync.Mutex<PutCache> = std.sync.Mutex.new<PutCache>(PutCache.new())
-    let token_cache: std.sync.Mutex<TokenCache> = std.sync.Mutex.new<TokenCache>(TokenCache.new())
-    let aws_cache: std.sync.Mutex<AwsCredsCache> = std.sync.Mutex.new<AwsCredsCache>(AwsCredsCache.new())
-    let pending: std.sync.Mutex<Map<u64, PendingAudit>> = std.sync.Mutex.new<Map<u64, PendingAudit>>(Map.new<u64, PendingAudit>())
-    defer release_caches(move put_cache, move token_cache, move aws_cache)
-    defer release_pending(move pending)
-
+): http.Exchange needs { DnsCache, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/*rest", 0u32)?
         b.add(http.Method.Head, "/*rest", 1u32)?
@@ -393,28 +391,28 @@ pub layer ProxyExchange(
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        handle_proxy_request(cfg, metrics, put_cache, token_cache, aws_cache, pending, meta, tls, mut req)
+        handle_proxy_request(cfg, metrics, put_cache, token_cache, aws_cache, pending, audit, meta, tls, mut req)
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        let taken: Option<PendingAudit> = std.sync.Mutex.with<Map<u64, PendingAudit>, Option<PendingAudit>>(pending, |mut m: Map<u64, PendingAudit>| -> Option<PendingAudit> {
+        let taken: Option<PendingAudit> = std.sync.Shared.with_mutex<Map<u64, PendingAudit>, Option<PendingAudit>>(pending, |mut m: Map<u64, PendingAudit>| -> Option<PendingAudit> {
             m.remove(meta.request_id)
         })
         match taken {
             Option.Some(item) => {
                 let rejected: str = if head.status >= 500u16 { "upstream_error" } else { "" }
-                finish_pipe_audit(metrics, item, head.status, rejected)
+                finish_pipe_audit(metrics, audit, item, head.status, rejected)
             }
             Option.None => {}
         }
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        let taken: Option<PendingAudit> = std.sync.Mutex.with<Map<u64, PendingAudit>, Option<PendingAudit>>(pending, |mut m: Map<u64, PendingAudit>| -> Option<PendingAudit> {
+        let taken: Option<PendingAudit> = std.sync.Shared.with_mutex<Map<u64, PendingAudit>, Option<PendingAudit>>(pending, |mut m: Map<u64, PendingAudit>| -> Option<PendingAudit> {
             m.remove(meta.request_id)
         })
         match taken {
-            Option.Some(item) => finish_pipe_audit(metrics, item, 499u16, "client_closed"),
+            Option.Some(item) => finish_pipe_audit(metrics, audit, item, 499u16, "client_closed"),
             Option.None => {}
         }
     }
@@ -423,8 +421,13 @@ pub layer ProxyExchange(
 pub fn run_http_server(
     cfg: Config,
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+    put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+    token_cache: std.sync.Shared<std.sync.Mutex<TokenCache>>,
+    aws_cache: std.sync.Shared<std.sync.Mutex<AwsCredsCache>>,
+    pending: std.sync.Shared<std.sync.Mutex<Map<u64, PendingAudit>>>,
+    audit: std.sync.Channel<str>,
 ) -> u8 needs {
-    http.Client, http.HostLookup, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random,
+    http.Client, http.HostLookup, DnsCache, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random,
     std.sys.Stdio, std.sys.TlsRoots, std.sys.Net, std.sys.Poll,
 } {
     let Option.Some(parts) = listen_addr_parts(cfg.proxy.http_listen) else {
@@ -449,7 +452,7 @@ pub fn run_http_server(
     let client_cfg: http.ClientReactorConfig = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
     let run_res: bool = try {
         provide {
-            ProxyExchange(cfg, metrics, false),
+            ProxyExchange(cfg, metrics, put_cache, token_cache, aws_cache, pending, audit, false),
             http.Ticker.None,
             http.SseHub.None,
             http.WorkerLane.None,
@@ -544,14 +547,19 @@ priv fn run_https_backend(
     move srv: http.BoundServer,
     cfg: Config,
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+    put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+    token_cache: std.sync.Shared<std.sync.Mutex<TokenCache>>,
+    aws_cache: std.sync.Shared<std.sync.Mutex<AwsCredsCache>>,
+    pending: std.sync.Shared<std.sync.Mutex<Map<u64, PendingAudit>>>,
+    audit: std.sync.Channel<str>,
 ) -> u8 needs {
-    http.Client, http.HostLookup, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random,
+    http.Client, http.HostLookup, DnsCache, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random,
     std.sys.Stdio, std.sys.TlsRoots, std.sys.Net, std.sys.Poll,
 } {
     let client_cfg: http.ClientReactorConfig = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
     let run_res: bool = try {
         provide {
-            ProxyExchange(cfg, metrics, true),
+            ProxyExchange(cfg, metrics, put_cache, token_cache, aws_cache, pending, audit, true),
             http.Ticker.None,
             http.SseHub.None,
             http.WorkerLane.None,
@@ -685,8 +693,13 @@ priv fn run_https_front(
 pub fn run_https_server(
     cfg: Config,
     metrics: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+    put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+    token_cache: std.sync.Shared<std.sync.Mutex<TokenCache>>,
+    aws_cache: std.sync.Shared<std.sync.Mutex<AwsCredsCache>>,
+    pending: std.sync.Shared<std.sync.Mutex<Map<u64, PendingAudit>>>,
+    audit: std.sync.Channel<str>,
 ) -> u8 needs {
-    http.Client, http.HostLookup, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random,
+    http.Client, http.HostLookup, DnsCache, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random,
     std.sys.Stdio, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.tasks.Tasks,
 } {
     let ca_cert: Vec<u8> = try {
@@ -767,13 +780,14 @@ pub fn run_https_server(
                     ca_key,
                     validity,
                     leaf_cache,
+                    audit,
                 )
             }
             workers.push_linear(move w)
         }
         let backend_task: std.tasks.Task<u8, std.tasks.NoError> = fork {
             match backend_ch.try_recv() {
-                Result.Ok(srv) => run_https_backend(move srv, cfg, metrics),
+                Result.Ok(srv) => run_https_backend(move srv, cfg, metrics, put_cache, token_cache, aws_cache, pending, audit),
                 Result.Err(_) => 1u8,
             }
         }

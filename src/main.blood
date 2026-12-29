@@ -173,6 +173,14 @@ priv fn run_proxy_mode(path: str) -> u8 needs {
         std.sys.Stdio.eprintln("heme-proxy: only IPv4 listen addresses are supported")
         return 2
     }
+    let tls_roots_pem: Vec<u8> = try {
+        load_preloaded_tls_pem(cfg.tls.upstream_ca)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("heme-proxy: could not load upstream TLS roots")
+            return 1
+        }
+    }
     let signals: std.sys.SignalWatcher = try {
         std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     } catch {
@@ -182,25 +190,33 @@ priv fn run_proxy_mode(path: str) -> u8 needs {
         }
     }
     let metrics: std.sync.Shared<std.sync.Mutex<MetricsState>> = std.sync.Shared.new_mutex<MetricsState>(MetricsState.new())
+    let put_cache: std.sync.Shared<std.sync.Mutex<PutCache>> = std.sync.Shared.new_mutex<PutCache>(PutCache.new())
+    let token_cache: std.sync.Shared<std.sync.Mutex<TokenCache>> = std.sync.Shared.new_mutex<TokenCache>(TokenCache.new())
+    let aws_cache: std.sync.Shared<std.sync.Mutex<AwsCredsCache>> = std.sync.Shared.new_mutex<AwsCredsCache>(AwsCredsCache.new())
+    let pending: std.sync.Shared<std.sync.Mutex<Map<u64, PendingAudit>>> = std.sync.Shared.new_mutex<Map<u64, PendingAudit>>(Map.new<u64, PendingAudit>())
+    let audit_ch: std.sync.Channel<str> = std.sync.Channel.new<str>(4096u64)
     let exit_code: u8 = provide {
-            ExtraTlsRoots(cfg.tls.upstream_ca),
-            VettedHostLookup(cfg.proxy.upstream_deny_cidrs),
+            PreloadedTlsRoots(tls_roots_pem),
+            DnsCacheLive(cfg.proxy.upstream_deny_cidrs),
+            CachedVettedHostLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             http.Ticker.None,
             http.SseHub.None,
             http.WorkerLane.None,
             http.PipeLane.None,
         } {
+            prewarm_config_hosts(cfg)
+            prewarm_auth_files(cfg, put_cache)
             scope {
                 let token = std.tasks.scope_token()
                 let exit_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(4u64)
                 let http_task: std.tasks.Task<u8, std.tasks.NoError> = fork {
-                    let code: u8 = run_http_server(cfg, metrics)
+                    let code: u8 = run_http_server(cfg, metrics, put_cache, token_cache, aws_cache, pending, audit_ch)
                     let _ = exit_ch.try_send(code)
                     code
                 }
                 let https_task: std.tasks.Task<u8, std.tasks.NoError> = fork {
-                    let code: u8 = run_https_server(cfg, metrics)
+                    let code: u8 = run_https_server(cfg, metrics, put_cache, token_cache, aws_cache, pending, audit_ch)
                     let _ = exit_ch.try_send(code)
                     code
                 }
@@ -208,6 +224,17 @@ priv fn run_proxy_mode(path: str) -> u8 needs {
                     let code: u8 = run_metrics_server(cfg, metrics)
                     let _ = exit_ch.try_send(code)
                     code
+                }
+                let dns_task: std.tasks.Task<u8, std.tasks.NoError> = fork {
+                    dns_cache_worker()
+                }
+                let auth_task: std.tasks.Task<u8, std.tasks.NoError> = fork {
+                    provide { VettedHostLookup(cfg.proxy.upstream_deny_cidrs) } {
+                        auth_refresh_worker(cfg, put_cache, token_cache, aws_cache)
+                    }
+                }
+                let audit_task: std.tasks.Task<u8, std.tasks.NoError> = fork {
+                    audit_writer(audit_ch)
                 }
                 std.sys.Stdio.eprintln("heme-proxy: listening http=${cfg.proxy.http_listen} https=${cfg.proxy.https_listen} metrics=${cfg.metrics.listen}")
                 let signaled: bool = false
@@ -249,6 +276,18 @@ priv fn run_proxy_mode(path: str) -> u8 needs {
                     .Ok(code) => code,
                     .Err { .. } => 1u8,
                 }
+                let _dns_rc: u8 = match std.tasks.Task.join<u8, std.tasks.NoError>(move dns_task) {
+                    .Ok(code) => code,
+                    .Err { .. } => 1u8,
+                }
+                let _auth_rc: u8 = match std.tasks.Task.join<u8, std.tasks.NoError>(move auth_task) {
+                    .Ok(code) => code,
+                    .Err { .. } => 1u8,
+                }
+                let _audit_rc: u8 = match std.tasks.Task.join<u8, std.tasks.NoError>(move audit_task) {
+                    .Ok(code) => code,
+                    .Err { .. } => 1u8,
+                }
                 exit_ch.close_drain(|move _: u8| {})
                 if early_exit {
                     1u8
@@ -259,6 +298,9 @@ priv fn run_proxy_mode(path: str) -> u8 needs {
                 }
             }
         }
+    release_caches(move put_cache, move token_cache, move aws_cache)
+    release_pending(move pending)
+    std.sync.Channel.close_drain(move audit_ch, |move _: str| {})
     let _ = try {
         signals.close()?
         true

@@ -40,13 +40,15 @@ priv fn t_refresh_grant(
 }
 
 priv fn wipe_caches(
-    move tokens: std.sync.Mutex<TokenCache>,
-    move puts: std.sync.Mutex<PutCache>,
+    move tokens: std.sync.Shared<std.sync.Mutex<TokenCache>>,
+    move puts: std.sync.Shared<std.sync.Mutex<PutCache>>,
 ) {
-    let tc: TokenCache = std.sync.Mutex.into_inner<TokenCache>(move tokens)
-    tc.wipe()
-    let pc: PutCache = std.sync.Mutex.into_inner<PutCache>(move puts)
-    pc.wipe()
+    std.sync.Shared.release_mutex_with<TokenCache>(move tokens, |move tc: TokenCache| {
+        tc.wipe()
+    })
+    std.sync.Shared.release_mutex_with<PutCache>(move puts, |move pc: PutCache| {
+        pc.wipe()
+    })
 }
 
 priv fn t_adc(kind: str, refresh: str, token_uri: str) -> str {
@@ -79,8 +81,8 @@ test "oauth2 client_credentials posts form and caches until early refresh" {
             200u16,
             "{\"access_token\":\"tok-1\",\"expires_in\":3600,\"token_type\":\"Bearer\"}",
         )
-        let tokens: std.sync.Mutex<TokenCache> = std.sync.Mutex.new<TokenCache>(TokenCache.new())
-        let puts: std.sync.Mutex<PutCache> = std.sync.Mutex.new<PutCache>(PutCache.new())
+        let tokens: std.sync.Shared<std.sync.Mutex<TokenCache>> = std.sync.Shared.new_mutex<TokenCache>(TokenCache.new())
+        let puts: std.sync.Shared<std.sync.Mutex<PutCache>> = std.sync.Shared.new_mutex<PutCache>(PutCache.new())
         let value: Value = t_client_creds(
             "https://oauth2.example/token",
             SecretRef.Literal { text: "cid+1" },
@@ -89,6 +91,7 @@ test "oauth2 client_credentials posts form and caches until early refresh" {
         )
         let first: Option<str> = resolve_put_token_cached(tokens, puts, "entry", value.clone())
         assert first is Option.Some { value: "tok-1" }
+        assert peek_put_token_cached(tokens, "entry") is Option.Some { value: "tok-1" }
         assert http.ClientStubCtrl.request_count() == 1u64
         let seen: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
         assert seen[0].method == http.Method.Post
@@ -126,8 +129,8 @@ test "oauth2 refresh_token rotates in memory and never writes the file" {
             200u16,
             "{\"access_token\":\"tok-1\",\"expires_in\":120,\"refresh_token\":\"ref-2\"}",
         )
-        let tokens: std.sync.Mutex<TokenCache> = std.sync.Mutex.new<TokenCache>(TokenCache.new())
-        let puts: std.sync.Mutex<PutCache> = std.sync.Mutex.new<PutCache>(PutCache.new())
+        let tokens: std.sync.Shared<std.sync.Mutex<TokenCache>> = std.sync.Shared.new_mutex<TokenCache>(TokenCache.new())
+        let puts: std.sync.Shared<std.sync.Mutex<PutCache>> = std.sync.Shared.new_mutex<PutCache>(PutCache.new())
         let value: Value = t_refresh_grant(
             "https://oauth2.example/token",
             SecretRef.Literal { text: "cid" },
@@ -185,8 +188,8 @@ test "gcp adc refresh uses token_uri (or default) and caches" {
             200u16,
             "{\"access_token\":\"gcp-1\",\"expires_in\":3600,\"token_type\":\"Bearer\"}",
         )
-        let tokens: std.sync.Mutex<TokenCache> = std.sync.Mutex.new<TokenCache>(TokenCache.new())
-        let puts: std.sync.Mutex<PutCache> = std.sync.Mutex.new<PutCache>(PutCache.new())
+        let tokens: std.sync.Shared<std.sync.Mutex<TokenCache>> = std.sync.Shared.new_mutex<TokenCache>(TokenCache.new())
+        let puts: std.sync.Shared<std.sync.Mutex<PutCache>> = std.sync.Shared.new_mutex<PutCache>(PutCache.new())
         let value: Value = Value.Gcp {
             variant: GcpVariant.Adc,
             adc_path: "/adc.json",
@@ -230,8 +233,8 @@ test "gcp adc failures fail closed" {
         std.sys.Fs.write("/wrong.json", std.bytes.of_str(t_adc("service_account", "r", "")))?
         std.sys.Fs.write("/http.json", std.bytes.of_str(t_adc("authorized_user", "r", "http://insecure/token")))?
         std.sys.Fs.write("/adc.json", std.bytes.of_str(t_adc("authorized_user", "r", "")))?
-        let tokens: std.sync.Mutex<TokenCache> = std.sync.Mutex.new<TokenCache>(TokenCache.new())
-        let puts: std.sync.Mutex<PutCache> = std.sync.Mutex.new<PutCache>(PutCache.new())
+        let tokens: std.sync.Shared<std.sync.Mutex<TokenCache>> = std.sync.Shared.new_mutex<TokenCache>(TokenCache.new())
+        let puts: std.sync.Shared<std.sync.Mutex<PutCache>> = std.sync.Shared.new_mutex<PutCache>(PutCache.new())
         let missing: Value = Value.Gcp {
             variant: GcpVariant.Adc,
             adc_path: "/missing.json",
@@ -269,8 +272,8 @@ test "gcp adc failures fail closed" {
 test "expired token is never forwarded; still-valid last good is kept on refresh failure" {
     provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
         http.ClientStubCtrl.on_post("/token", 200u16, "{\"access_token\":\"tok-1\",\"expires_in\":3600}")
-        let tokens: std.sync.Mutex<TokenCache> = std.sync.Mutex.new<TokenCache>(TokenCache.new())
-        let puts: std.sync.Mutex<PutCache> = std.sync.Mutex.new<PutCache>(PutCache.new())
+        let tokens: std.sync.Shared<std.sync.Mutex<TokenCache>> = std.sync.Shared.new_mutex<TokenCache>(TokenCache.new())
+        let puts: std.sync.Shared<std.sync.Mutex<PutCache>> = std.sync.Shared.new_mutex<PutCache>(PutCache.new())
         let value: Value = t_client_creds(
             "https://oauth2.example/token",
             SecretRef.Literal { text: "cid" },

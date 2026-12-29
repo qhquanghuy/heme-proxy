@@ -20,17 +20,29 @@ pub fn decode_hmac_key(text: str, encoding: KeyEncoding) -> Option<Vec<u8>> {
     }
 }
 
+/// Non-blocking request-path lookup: literals decode directly; file keys use the refreshed cache.
+pub fn peek_hmac_key_cached(
+    put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+    cache_key: str,
+    key: HmacKey,
+) -> Option<Vec<u8>> {
+    let text_opt: Option<str> = match key.source {
+        .Literal { text } => Option.Some(text.clone()),
+        KeySource.File { .. } => peek_put_cache(put_cache, cache_key),
+    }
+    match text_opt {
+        Option.Some(text) => decode_hmac_key(text, key.encoding.clone()),
+        Option.None => Option.None,
+    }
+}
+
+/// Background-only refresh path: resolves literal/file HMAC key text into the shared cache.
 pub fn resolve_hmac_key_cached(
-    put_cache: std.sync.Mutex<PutCache>,
+    put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
     cache_key: str,
     key: HmacKey,
 ) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let text_opt: Option<str> = std.sync.Mutex.with<PutCache, Option<str>>(
-        put_cache,
-        |mut c: PutCache| -> Option<str> {
-            c.resolve_key_source(cache_key.clone(), key.source.clone())
-        },
-    )
+    let text_opt: Option<str> = resolve_key_source_shared(put_cache, cache_key, key.source.clone())
     match text_opt {
         Option.Some(text) => decode_hmac_key(text, key.encoding.clone()),
         Option.None => Option.None,

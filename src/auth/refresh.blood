@@ -1,0 +1,113 @@
+namespace heme_proxy;
+
+
+/// Startup prewarm for file-backed secrets and HMAC keys only (no network calls).
+pub fn prewarm_auth_files(
+    cfg: Config,
+    put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    for i in 0..cfg.auths.len() {
+        let entry: AuthEntry = cfg.auths[i]
+        match entry.attach {
+            Attach.Put { put } => match put.value {
+                .File { path, ttl_ms } => {
+                    let _ = resolve_file_shared(put_cache, entry.name.clone(), path, ttl_ms)
+                },
+                _ => {}
+            },
+            Attach.Hmac { hmac } => match hmac.key.source {
+                KeySource.File { .. } => {
+                    let key_id: str = "${entry.name}|hmac_key"
+                    let _ = resolve_hmac_key_cached(put_cache, key_id, hmac.key.clone())
+                },
+                KeySource.Literal { .. } => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+/// Refreshes every configured auth source once on the background refresh task only; reactor and
+/// frontend request paths use the non-blocking peek helpers.
+pub fn refresh_auth_once(
+    cfg: Config,
+    put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+    token_cache: std.sync.Shared<std.sync.Mutex<TokenCache>>,
+    aws_cache: std.sync.Shared<std.sync.Mutex<AwsCredsCache>>,
+) -> (u64, u64) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let attempts: u64 = 0u64
+    let failures: u64 = 0u64
+    for i in 0..cfg.auths.len() {
+        let entry: AuthEntry = cfg.auths[i]
+        match entry.attach {
+            Attach.Put { put } => match put.value {
+                .File { path, ttl_ms } => {
+                    let _ = resolve_file_shared(put_cache, entry.name.clone(), path, ttl_ms)
+                },
+                .OAuth2 { .. } | .Gcp { .. } => {
+                    attempts = attempts + 1u64
+                    match resolve_put_token_cached(
+                        token_cache,
+                        put_cache,
+                        entry.name.clone(),
+                        put.value.clone(),
+                    ) {
+                        Option.Some(_) => {}
+                        Option.None => { failures = failures + 1u64 }
+                    }
+                },
+                .Literal { .. } => {}
+            },
+            Attach.Hmac { hmac } => match hmac.key.source {
+                KeySource.File { .. } => {
+                    let key_id: str = "${entry.name}|hmac_key"
+                    let _ = resolve_hmac_key_cached(put_cache, key_id, hmac.key.clone())
+                },
+                KeySource.Literal { .. } => {}
+            },
+            Attach.AwsSigV4 { creds } => match creds {
+                AwsCreds.Sso { config } => {
+                    attempts = attempts + 1u64
+                    match prepare_aws_credentials_cached(aws_cache, config) {
+                        Option.Some(_) => {}
+                        Option.None => { failures = failures + 1u64 }
+                    }
+                }
+            },
+        }
+    }
+    (attempts, failures)
+}
+
+/// Background refresh loop. Sleeping in short slices keeps shutdown responsive without blocking
+/// any reactor/frontend loop.
+pub fn auth_refresh_worker(
+    cfg: Config,
+    put_cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+    token_cache: std.sync.Shared<std.sync.Mutex<TokenCache>>,
+    aws_cache: std.sync.Shared<std.sync.Mutex<AwsCredsCache>>,
+) -> u8 needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let fast_left: u64 = 20u64
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        let result: (u64, u64) = refresh_auth_once(cfg, put_cache, token_cache, aws_cache)
+        let attempts: u64 = result.0
+        let failed: u64 = result.1
+        let any_ok: bool = attempts > failed
+        let slice_ms: u64 = if failed > 0u64 && !any_ok && fast_left > 0u64 {
+            fast_left = fast_left - 1u64
+            25u64
+        } else {
+            1000u64
+        }
+        if slice_ms == 25u64 {
+            std.sys.Clock.sleep(std.time.millis(25))
+        } else {
+            for _ in 0..10u64 {
+                if std.tasks.scope_cancelled() { break }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+        }
+    }
+    0u8
+}

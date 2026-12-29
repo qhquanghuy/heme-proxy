@@ -225,16 +225,15 @@ priv fn method_from_str(method: str) -> Option<http.Method> {
     }
 }
 
-/// Builds a validated upstream request: body cap, resolved-IP deny check, method/header validation,
-/// and per-phase timeouts (headers and body idle both bounded by the configured header timeout).
-pub fn build_upstream_request(
+/// Builds a validated upstream request with already-resolved, vetted addresses.
+pub fn build_upstream_request_with_addrs(
     req: Req,
     proxy: ProxyConfig,
-) -> http.ClientRequest needs { std.sys.Dns } fails { UpstreamError } {
+    addrs: Vec<str>,
+) -> http.ClientRequest fails { UpstreamError } {
     if req.body.len() > proxy.max_request_body_bytes {
         fail UpstreamError { status: 413u16, reason: "body_too_large" }
     }
-    let addrs: Vec<str> = resolve_for_check(req.host)?
     if !addrs_allowed(addrs, proxy.upstream_deny_cidrs) {
         fail UpstreamError { status: 403u16, reason: "upstream_denied" }
     }
@@ -280,6 +279,35 @@ pub fn build_upstream_request(
         creq.body = http.ClientBody.Bytes { data: req.body.clone() }
     }
     creq
+}
+
+/// Builds a validated upstream request using direct DNS (startup/tests only).
+pub fn build_upstream_request(
+    req: Req,
+    proxy: ProxyConfig,
+) -> http.ClientRequest needs { std.sys.Dns } fails { UpstreamError } {
+    if req.body.len() > proxy.max_request_body_bytes {
+        fail UpstreamError { status: 413u16, reason: "body_too_large" }
+    }
+    let addrs: Vec<str> = resolve_for_check(req.host)?
+    build_upstream_request_with_addrs(req, proxy, addrs)?
+}
+
+/// Request-path builder: never performs DNS I/O. On a cache miss it queues a background lookup and
+/// fails closed so the client can retry once the answer is cached.
+pub fn build_upstream_request_cached(
+    req: Req,
+    proxy: ProxyConfig,
+) -> http.ClientRequest needs { DnsCache } fails { UpstreamError } {
+    if req.body.len() > proxy.max_request_body_bytes {
+        fail UpstreamError { status: 413u16, reason: "body_too_large" }
+    }
+    match DnsCache.lookup(req.host) {
+        DnsLookup.Found { addrs } => build_upstream_request_with_addrs(req, proxy, addrs)?,
+        DnsLookup.Rejected => fail UpstreamError { status: 403u16, reason: "upstream_denied" },
+        DnsLookup.Failed => fail UpstreamError { status: 502u16, reason: "dns_failed" },
+        DnsLookup.Pending => fail UpstreamError { status: 503u16, reason: "dns_unavailable" },
+    }
 }
 
 /// Buffered upstream client used by tests and non-streaming callers: builds the validated request,
@@ -359,26 +387,51 @@ pub layer VettedHostLookup(deny_cidrs: Vec<str>): http.HostLookup needs { std.sy
     }
 }
 
-/// Optional extra upstream trust PEM appended to host roots (for local/private upstream CAs).
-pub layer ExtraTlsRoots(extra_ca: str): std.sys.TlsRoots needs { std.sys.TlsRoots, std.sys.Fs } {
-    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
-        let base: std.sys.RootSource = std.sys.TlsRoots.system_roots()?
-        if extra_ca.len() == 0u64 { return base }
-        let extra: Vec<u8> = std.sys.Fs.read(extra_ca)?
-        match move base {
-            .Pem { bytes } => {
-                bytes.push_bytes(extra.view_of())
-                .Pem { bytes }
-            }
-            .Der { certs, .. } => {
-                let out: std.bytes.Bytes = std.bytes.Bytes.new()
-                for i in 0..certs.len() {
-                    let pem: Vec<u8> = tls.cert_pem(certs[i].view_of())
-                    out.push_bytes(pem.view_of())
-                }
-                out.push_bytes(extra.view_of())
-                .Pem { bytes: out }
-            }
+/// Reactor-safe host lookup: answers from the background DNS cache and queues misses.
+pub layer CachedVettedHostLookup: http.HostLookup needs { DnsCache } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        match DnsCache.lookup(host) {
+            DnsLookup.Found { addrs } => addrs,
+            DnsLookup.Rejected => fail http.FetchError.PrivateAddress { host: host.clone(), addr: host.clone() },
+            DnsLookup.Failed => fail http.FetchError.NoAddress { host: host.clone() },
+            DnsLookup.Pending => fail http.FetchError.NoAddress { host: host.clone() },
         }
+    }
+}
+
+/// Loads host trust roots plus optional extra upstream CA once at startup (outside event loops).
+pub fn load_preloaded_tls_pem(extra_ca: str) -> Vec<u8>
+    needs { std.sys.TlsRoots, std.sys.Fs } fails { std.sys.IoError } {
+    let base: std.sys.RootSource = std.sys.TlsRoots.system_roots()?
+    let extra: Vec<u8> = if extra_ca.len() == 0u64 {
+        Vec.new()
+    } else {
+        std.sys.Fs.read(extra_ca)?
+    }
+    let pem: std.bytes.Bytes = match move base {
+        .Pem { bytes } => bytes,
+        .Der { certs, .. } => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            for i in 0..certs.len() {
+                let part: Vec<u8> = tls.cert_pem(certs[i].view_of())
+                out.push_bytes(part.view_of())
+            }
+            out
+        }
+    }
+    let out_vec: Vec<u8> = pem.into_vec()
+    if extra.len() > 0u64 {
+        let merged: Vec<u8> = out_vec.clone()
+        merged.push_bytes(extra.view_of())
+        merged
+    } else {
+        out_vec
+    }
+}
+
+/// Preloaded roots for reactor/frontend use: no filesystem access during request handling.
+pub layer PreloadedTlsRoots(pem: Vec<u8>): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource {
+        std.sys.RootSource.Pem { bytes: std.bytes.Bytes.from_vec(pem.clone()) }
     }
 }

@@ -285,17 +285,21 @@ test "sso cache snapshot is mutex-protected and wipes cleanly" {
             s_portal_body("ASIACACHED", "secret-cached", "session-cached", 1_700_003_600u64 * 1000u64),
         )
         let cfg: AwsSsoConfig = s_cfg("", "", "")
-        let cache: std.sync.Mutex<AwsCredsCache> = std.sync.Mutex.new<AwsCredsCache>(AwsCredsCache.new())
+        let cache: std.sync.Shared<std.sync.Mutex<AwsCredsCache>> = std.sync.Shared.new_mutex<AwsCredsCache>(AwsCredsCache.new())
         assert prepare_aws_credentials_cached(cache, cfg) is Option.Some { .. }
+        assert peek_aws_credentials_cached(cache, cfg) is Option.Some { .. }
         assert prepare_aws_credentials_cached(cache, cfg) is Option.Some { .. }
         assert http.ClientStubCtrl.request_count() == 1u64
-        let inner: AwsCredsCache = std.sync.Mutex.into_inner<AwsCredsCache>(move cache)
-        assert inner.tokens[0].access_token == "tok-1"
-        assert inner.creds[0].secret_access_key == "secret-cached"
-        inner.wipe()
-        assert inner.tokens[0].access_token.len() == 0u64
-        assert inner.tokens[0].refresh_token.len() == 0u64
-        assert inner.creds[0].secret_access_key.len() == 0u64
-        assert inner.creds[0].session_token.len() == 0u64
+        std.sync.Shared.with_mutex<AwsCredsCache, ()>(cache, |mut c: AwsCredsCache| -> () {
+            assert c.tokens[0].access_token == "tok-1"
+            assert c.creds[0].secret_access_key == "secret-cached"
+        })
+        std.sync.Shared.release_mutex_with<AwsCredsCache>(move cache, |move inner: AwsCredsCache| {
+            inner.wipe()
+            assert inner.tokens[0].access_token.len() == 0u64
+            assert inner.tokens[0].refresh_token.len() == 0u64
+            assert inner.creds[0].secret_access_key.len() == 0u64
+            assert inner.creds[0].session_token.len() == 0u64
+        })
     }
 }

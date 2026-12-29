@@ -293,3 +293,28 @@
   raw half-close directions, interest cache). Local check script proves passthrough with
   an upstream cert outside the heme CA, MITM rejection, audit, and idle close; it uses a
   private user+net namespace when non-root cannot bind real port 443.
+
+## Blocking-call refactor (reactor/frontend isolation)
+
+- Reactor/frontend loops no longer perform DNS, secret-file reads, token/SSO refresh HTTP, or
+  audit stdout writes:
+  - `DnsCacheLive` + `dns_cache_worker` resolve asynchronously; request paths call only
+    `DnsCache.lookup` (cached/stale answer, queued miss, or cached reject/failure). `PipeLane`
+    uses `CachedVettedHostLookup`; backend builds requests with `build_upstream_request_cached`;
+    HTTPS SNI warming and passthrough `RawResolving` use the same cache. Startup prewarms
+    concrete configured hosts; a first request to an unresolved wildcard host fails closed with
+    503 `dns_unavailable` until the background answer lands.
+  - Auth caches are `Shared<Mutex<...>>`: request paths use `peek_*` only. File secrets/HMAC keys
+    prewarm at startup and refresh in the background; OAuth2/GCP/SSO refresh runs in
+    `auth_refresh_worker` (fast 25ms retry burst only while every network attempt fails, then 1s).
+    Startup prewarm is file-only (no network calls); first requests use cache and fail closed 500
+    until the background worker fills it.
+  - Audit lines enqueue to a bounded 4096-entry `Channel<str>`; `audit_writer` is the only proxy
+    path touching stdout. If the queue is full, audit lines are dropped rather than stalling a loop.
+  - Upstream TLS roots are loaded once at startup into `PreloadedTlsRoots`; `PipeLane` never reads
+    CA files on the reactor thread.
+- Remaining synchronous calls are intentionally off-loop/startup/background only: config/CA/root
+  file reads and listener setup at startup, the background DNS/auth/audit worker tasks, and direct
+  test helpers (`build_upstream_request`, `VettedHostLookup`, `resolve_for_check`).
+- Verification: `blood check`, `blood test` (166 tests), `blood build`, `scripts/smoke.sh`, and
+  `my-nix-flake/scripts/check-agent-egress.sh local` all pass; secret/config invariants unchanged.

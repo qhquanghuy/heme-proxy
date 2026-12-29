@@ -17,6 +17,118 @@ pub fn PutCache.new() -> PutCache {
     PutCache { items: Vec.new() }
 }
 
+/// Non-blocking cache lookup used on reactor and frontend loops. Never performs file I/O.
+pub fn PutCache.peek(cache: PutCache, cache_key: str) -> Option<str> {
+    for i in 0..cache.items.len() {
+        if cache.items[i].cache_key == cache_key && cache.items[i].has_value {
+            return Option.Some(cache.items[i].value.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn peek_put_cache(cache: std.sync.Shared<std.sync.Mutex<PutCache>>, cache_key: str) -> Option<str> {
+    std.sync.Shared.with_mutex<PutCache, Option<str>>(cache, |mut c: PutCache| -> Option<str> {
+        c.peek(cache_key.clone())
+    })
+}
+
+/// Resolves a literal immediately, or peeks a previously refreshed file value without blocking.
+pub fn peek_put_value(
+    cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+    cache_key: str,
+    value: Value,
+) -> Option<str> {
+    match value {
+        .Literal { text } => Option.Some(text.clone()),
+        .File { .. } => peek_put_cache(cache, cache_key),
+        _ => Option.None,
+    }
+}
+
+/// File refresh used by the background auth worker: reads outside the cache mutex so loop-side
+/// peeks never wait on filesystem I/O.
+pub fn resolve_file_shared(
+    cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+    cache_key: str,
+    path: str,
+    ttl_ms: u64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let fresh: Option<str> = std.sync.Shared.with_mutex<PutCache, Option<str>>(cache, |mut c: PutCache| -> Option<str> {
+        for i in 0..c.items.len() {
+            if c.items[i].cache_key == cache_key && c.items[i].has_value && now_ns < c.items[i].expires_at_ns {
+                return Option.Some(c.items[i].value.clone())
+            }
+        }
+        Option.None
+    })
+    if fresh is Option.Some { .. } { return fresh }
+    let read_res: Option<str> = try {
+        let bytes: Vec<u8> = std.sys.Fs.read(path)?
+        Option.Some(std.bytes.to_str(bytes.view_of())?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    match read_res {
+        Option.Some(raw) => {
+            let trimmed: str = trim_eol(raw)
+            if trimmed.len() > 0u64 {
+                std.sync.Shared.with_mutex<PutCache, ()>(cache, |mut c: PutCache| -> () {
+                    let idx: Option<u64> = Option.None
+                    for i in 0..c.items.len() {
+                        if c.items[i].cache_key == cache_key {
+                            idx = Option.Some(i)
+                            break
+                        }
+                    }
+                    let slot: u64 = match idx {
+                        Option.Some(i) => i,
+                        Option.None => {
+                            c.items.push(PutValueItem {
+                                cache_key: cache_key.clone(),
+                                has_value: false,
+                                value: "",
+                                expires_at_ns: 0u64,
+                            })
+                            c.items.len() - 1u64
+                        }
+                    }
+                    c.items[slot].has_value = true
+                    c.items[slot].value = trimmed.clone()
+                    c.items[slot].expires_at_ns = now_ns.saturating_add(ttl_ms.saturating_mul(1_000_000u64))
+                })
+                return Option.Some(trimmed)
+            }
+        }
+        Option.None => {}
+    }
+    peek_put_cache(cache, cache_key)
+}
+
+pub fn resolve_secret_ref_shared(
+    cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+    cache_key: str,
+    ref: SecretRef,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match ref {
+        .Literal { text } => Option.Some(text.clone()),
+        .File { path, ttl_ms } => resolve_file_shared(cache, cache_key, path, ttl_ms),
+    }
+}
+
+pub fn resolve_key_source_shared(
+    cache: std.sync.Shared<std.sync.Mutex<PutCache>>,
+    cache_key: str,
+    source: KeySource,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match source {
+        .Literal { text } => Option.Some(text.clone()),
+        .File { path, ttl_ms } => resolve_file_shared(cache, cache_key, path, ttl_ms),
+    }
+}
+
 /// Zeroizes cached secret values in place before the cache is released.
 pub fn PutCache.wipe(mut cache: PutCache) {
     for item in mut cache.items {

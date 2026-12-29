@@ -1,0 +1,25 @@
+namespace heme_proxy;
+
+test "dns cache queues misses off-loop and serves vetted cached answers" {
+    let deny: Vec<str> = ["127.0.0.0/8", "169.254.0.0/16"]
+    provide { std.sys.Dns.Memory, std.sys.Clock.Test, DnsCacheLive(deny) } {
+        std.sys.DnsTable.set("ok.test", ["93.184.216.34"])
+        std.sys.DnsTable.set("mapped.test", ["::ffff:127.0.0.1"])
+        // First lookup queues only; no resolver call happened on the caller path.
+        assert DnsCache.lookup("ok.test") is DnsLookup.Pending
+        assert DnsCache.next_job() is Option.Some { value: "ok.test" }
+        // While in flight, repeated lookups do not queue duplicates.
+        assert DnsCache.lookup("ok.test") is DnsLookup.Pending
+        assert DnsCache.next_job() is Option.None
+        let got: Option<Vec<str>> = DnsCache.resolve_blocking("ok.test")
+        assert got is Option.Some { .. }
+        let cached: DnsLookup = DnsCache.lookup("ok.test")
+        let DnsLookup.Found { addrs } = cached else { assert false; return }
+        assert addrs.len() == 1u64 && addrs[0] == "93.184.216.34"
+        // IP literals answer directly; denied mapped IPv6 is not stored or served.
+        assert DnsCache.lookup("93.184.216.34") is DnsLookup.Found { .. }
+        assert DnsCache.lookup("127.0.0.1") is DnsLookup.Rejected
+        let _ = DnsCache.resolve_blocking("mapped.test")
+        assert DnsCache.lookup("mapped.test") is DnsLookup.Rejected
+    }
+}

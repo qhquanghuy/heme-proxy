@@ -537,14 +537,26 @@ priv fn resolve_aws_credentials(mut cache: AwsCredsCache, a: AwsSsoConfig) -> Op
     }
 }
 
-/// Shared-cache variant: holds the mutex only for snapshotting/storing, never across SSO HTTP calls.
+/// Non-blocking request-path lookup: returns only unexpired cached role credentials.
+pub fn peek_aws_credentials_cached(
+    cache: std.sync.Shared<std.sync.Mutex<AwsCredsCache>>,
+    a: AwsSsoConfig,
+) -> Option<AwsCredentials> needs { std.sys.Clock } {
+    let now_ms: u64 = aws_now_wall_ns() / 1_000_000u64
+    std.sync.Shared.with_mutex<AwsCredsCache, Option<AwsCredentials>>(cache, |mut c: AwsCredsCache| -> Option<AwsCredentials> {
+        peek_cached_aws_creds(c, a.clone(), now_ms)
+    })
+}
+
+/// Background-only refresh path: holds the mutex only for snapshotting/storing, never across SSO
+/// HTTP calls. Must not run on a reactor/frontend loop.
 pub fn prepare_aws_credentials_cached(
-    cache: std.sync.Mutex<AwsCredsCache>,
+    cache: std.sync.Shared<std.sync.Mutex<AwsCredsCache>>,
     a: AwsSsoConfig,
 ) -> Option<AwsCredentials> needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let now_ms: u64 = aws_now_wall_ns() / 1_000_000u64
-    let cached: Option<AwsCredentials> = std.sync.Mutex.with<AwsCredsCache, Option<AwsCredentials>>(cache, |mut c: AwsCredsCache| -> Option<AwsCredentials> {
-        peek_cached_aws_creds(c, a, now_ms)
+    let cached: Option<AwsCredentials> = std.sync.Shared.with_mutex<AwsCredsCache, Option<AwsCredentials>>(cache, |mut c: AwsCredsCache| -> Option<AwsCredentials> {
+        peek_cached_aws_creds(c, a.clone(), now_ms)
     })
     match cached {
         Option.Some(c) => {
@@ -554,12 +566,12 @@ pub fn prepare_aws_credentials_cached(
         }
         Option.None => {}
     }
-    let snapshot: AwsCredsCache = std.sync.Mutex.with<AwsCredsCache, AwsCredsCache>(cache, |mut c: AwsCredsCache| -> AwsCredsCache {
+    let snapshot: AwsCredsCache = std.sync.Shared.with_mutex<AwsCredsCache, AwsCredsCache>(cache, |mut c: AwsCredsCache| -> AwsCredsCache {
         clone_aws_cache(c)
     })
-    let outcome: AwsFetchOutcome = fetch_aws_outcome(snapshot, a)
-    let token_key: str = aws_token_key(a)
-    std.sync.Mutex.with<AwsCredsCache, Option<AwsCredentials>>(cache, |mut c: AwsCredsCache| -> Option<AwsCredentials> {
+    let outcome: AwsFetchOutcome = fetch_aws_outcome(snapshot, a.clone())
+    let token_key: str = aws_token_key(a.clone())
+    std.sync.Shared.with_mutex<AwsCredsCache, Option<AwsCredentials>>(cache, |mut c: AwsCredsCache| -> Option<AwsCredentials> {
         match outcome.token {
             Option.Some(t) => store_cached_aws_token(mut c, token_key, t),
             Option.None => {}

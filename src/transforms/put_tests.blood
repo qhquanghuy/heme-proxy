@@ -504,3 +504,20 @@ test "old swap equivalence across random tokens and headers" (seed: u64) {
         }
     }
 }
+
+test "shared file cache serves stale peeks while background refresh updates" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.write("/shared-secret", std.bytes.of_str("v1\n"))?
+        let cache: std.sync.Shared<std.sync.Mutex<PutCache>> = std.sync.Shared.new_mutex<PutCache>(PutCache.new())
+        defer std.sync.Shared.release_mutex_with<PutCache>(move cache, |move inner: PutCache| {
+            inner.wipe()
+        })
+        assert resolve_file_shared(cache, "s1", "/shared-secret", 60_000u64) is Option.Some { value: "v1" }
+        assert peek_put_cache(cache, "s1") is Option.Some { value: "v1" }
+        std.sys.Fs.write("/shared-secret", std.bytes.of_str("v2\n"))?
+        std.sys.Clock.Test.advance(std.time.nanos(60_000_000_000))
+        assert peek_put_cache(cache, "s1") is Option.Some { value: "v1" }
+        assert resolve_file_shared(cache, "s1", "/shared-secret", 60_000u64) is Option.Some { value: "v2" }
+        assert peek_put_cache(cache, "s1") is Option.Some { value: "v2" }
+    }
+}
