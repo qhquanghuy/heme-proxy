@@ -301,9 +301,11 @@
   - `DnsCacheLive` + `dns_cache_worker` resolve asynchronously; request paths call only
     `DnsCache.lookup` (cached/stale answer, queued miss, or cached reject/failure). `PipeLane`
     uses `CachedVettedHostLookup`; backend builds requests with `build_upstream_request_cached`;
-    HTTPS SNI warming and passthrough `RawResolving` use the same cache. Startup prewarms
-    concrete configured hosts; a first request to an unresolved wildcard host fails closed with
-    503 `dns_unavailable` until the background answer lands.
+    HTTPS SNI waits in `TlsResolving` for a cache answer before MITM handshake, and passthrough
+    waits in `RawResolving`, so wildcard hosts work on the first HTTPS request without blocking
+    a worker loop. Startup prewarms concrete configured hosts; a first plain-HTTP request to an
+    unresolved wildcard host fails closed with 503 `dns_unavailable` until the background answer
+    lands.
   - Auth caches are `Shared<Mutex<...>>`: request paths use `peek_*` only. File secrets/HMAC keys
     prewarm at startup and refresh in the background; OAuth2/GCP/SSO refresh runs in
     `auth_refresh_worker` (fast 25ms retry burst only while every network attempt fails, then 1s).

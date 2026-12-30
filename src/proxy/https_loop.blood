@@ -60,6 +60,12 @@ priv linear enum LoopConn {
         host: str
         start_ms: u64
     }
+    TlsResolving {
+        client: std.os.Fd
+        rx: std.bytes.Bytes
+        deadline_ms: u64
+        host: str
+    }
     RawRelay {
         client: std.os.Fd
         up: std.os.Fd
@@ -248,6 +254,13 @@ priv fn apply_loop_interest(
             loop_timer_set_ms(mut timers, slot, Option.Some(https_now_ms().saturating_add(10u64)))
             LoopConn.RawResolving { client, rx, deadline_ms, host, start_ms }
         }
+        LoopConn.TlsResolving { client, rx, deadline_ms, host } => {
+            sync_loop_fd(mut poller, client.borrow(), ctok, std.sys.Interest.empty(), mut client_reg, mut client_want, slot)
+            up_reg[slot] = false
+            up_want[slot] = std.sys.Interest.empty()
+            loop_timer_set_ms(mut timers, slot, Option.Some(https_now_ms().saturating_add(10u64)))
+            LoopConn.TlsResolving { client, rx, deadline_ms, host }
+        }
         LoopConn.RawRelay {
             client,
             up,
@@ -339,6 +352,9 @@ priv fn close_loop_conn(audit: std.sync.Channel<str>, move c: LoopConn) needs { 
         }
         LoopConn.RawResolving { client, host, start_ms, .. } => {
             close_raw_client(audit, move client, host, start_ms)
+        }
+        LoopConn.TlsResolving { client, .. } => {
+            std.sys.Net.close_quiet(move client)
         }
         LoopConn.RawRelay { client, up, host, start_ms, .. } => {
             close_raw_pair(audit, move client, move up, host, start_ms)
@@ -1016,8 +1032,49 @@ priv fn process_sni(
         std.sys.Net.close_quiet(move fd)
         return Option.None
     }
-    // Warm the async DNS cache while TLS terminates; never blocks the worker loop.
-    let _ = DnsCache.lookup(name)
+    match DnsCache.lookup(name) {
+        DnsLookup.Found { .. } => process_sni_mitm(
+            move fd,
+            move rx,
+            name,
+            deadline_ms,
+            internal_port,
+            ca_der,
+            ca_key,
+            validity,
+            leaf_cache,
+        ),
+        DnsLookup.Pending => Option.Some(LoopConn.TlsResolving {
+            client: move fd,
+            rx: move rx,
+            deadline_ms,
+            host: name,
+        }),
+        DnsLookup.Rejected | DnsLookup.Failed => process_sni_mitm(
+            move fd,
+            move rx,
+            name,
+            deadline_ms,
+            internal_port,
+            ca_der,
+            ca_key,
+            validity,
+            leaf_cache,
+        ),
+    }
+}
+
+priv fn process_sni_mitm(
+    move fd: std.os.Fd,
+    move rx: std.bytes.Bytes,
+    name: str,
+    deadline_ms: u64,
+    internal_port: u16,
+    ca_der: Vec<u8>,
+    ca_key: [u8; 32],
+    validity: tls.CertValidity,
+    leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
+) -> Option<LoopConn> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
     let now_ms: u64 = https_now_ms()
     let cached_leaf: Option<GeneratedLeaf> = std.sync.Shared.with_mutex<LeafCache, Option<GeneratedLeaf>>(
         leaf_cache,
@@ -1076,6 +1133,53 @@ priv fn process_sni(
         deadline_ms,
         internal_port,
     )
+}
+
+priv fn process_tls_resolving(
+    move client: std.os.Fd,
+    move rx: std.bytes.Bytes,
+    deadline_ms: u64,
+    move host: str,
+    internal_port: u16,
+    ca_der: Vec<u8>,
+    ca_key: [u8; 32],
+    validity: tls.CertValidity,
+    leaf_cache: std.sync.Shared<std.sync.Mutex<LeafCache>>,
+) -> Option<LoopConn> needs { DnsCache, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if https_now_ms() >= deadline_ms {
+        std.sys.Net.close_quiet(move client)
+        return Option.None
+    }
+    match DnsCache.lookup(host) {
+        DnsLookup.Found { .. } => process_sni_mitm(
+            move client,
+            move rx,
+            host,
+            deadline_ms,
+            internal_port,
+            ca_der,
+            ca_key,
+            validity,
+            leaf_cache,
+        ),
+        DnsLookup.Pending => Option.Some(LoopConn.TlsResolving {
+            client: move client,
+            rx: move rx,
+            deadline_ms,
+            host: move host,
+        }),
+        DnsLookup.Rejected | DnsLookup.Failed => process_sni_mitm(
+            move client,
+            move rx,
+            host,
+            deadline_ms,
+            internal_port,
+            ca_der,
+            ca_key,
+            validity,
+            leaf_cache,
+        ),
+    }
 }
 
 priv fn process_connecting(
@@ -1193,6 +1297,17 @@ priv fn process_loop_conn(
             deadline_ms,
             started_ms,
             cfg,
+            internal_port,
+            ca_der,
+            ca_key,
+            validity,
+            leaf_cache,
+        ),
+        LoopConn.TlsResolving { client, rx, deadline_ms, host } => process_tls_resolving(
+            move client,
+            move rx,
+            deadline_ms,
+            move host,
             internal_port,
             ca_der,
             ca_key,
@@ -1435,57 +1550,58 @@ pub fn https_loop_worker(
                         match move taken {
                             Option.None => {}
                             Option.Some(conn) => {
-                                match move conn {
-                                    LoopConn.RawResolving { client, rx, deadline_ms, host, start_ms } => {
-                                        let processed: Option<LoopConn> = process_raw_resolving(
-                                            audit,
-                                            move client,
-                                            move rx,
-                                            deadline_ms,
-                                            move host,
-                                            start_ms,
-                                        )
-                                        match processed {
-                                            Option.None => {
-                                                client_reg[tslot] = false
-                                                client_want[tslot] = std.sys.Interest.empty()
-                                                up_reg[tslot] = false
-                                                up_want[tslot] = std.sys.Interest.empty()
-                                                timers.set(tslot, Option.None)
-                                                gens[tslot] = loop_next_gen(gens[tslot])
-                                                free.push(tslot)
-                                            }
-                                            Option.Some(next) => {
-                                                let gen: u32 = gens[tslot]
-                                                let synced: LoopConn = apply_loop_interest(
-                                                    move next,
-                                                    tslot,
-                                                    gen,
-                                                    cfg.proxy.relay_idle_timeout_ms,
-                                                    mut poller,
-                                                    mut client_reg,
-                                                    mut client_want,
-                                                    mut up_reg,
-                                                    mut up_want,
-                                                    mut timers,
-                                                )
-                                                let old = std.mem.replace<Option<LoopConn>>(mut conns[tslot], Option.Some(move synced))
-                                                match move old {
-                                                    Option.None => {}
-                                                    Option.Some(old_conn) => close_loop_conn(audit, move old_conn),
-                                                }
+                                let resolving: bool = conn is LoopConn.RawResolving { .. } || conn is LoopConn.TlsResolving { .. }
+                                if resolving {
+                                    let gen: u32 = gens[tslot]
+                                    let processed: Option<LoopConn> = process_loop_conn(
+                                        audit,
+                                        move conn,
+                                        LoopEvent { from_client: false, readable: false, writable: false, end: false },
+                                        cfg,
+                                        internal_port,
+                                        ca_der,
+                                        ca_key,
+                                        validity,
+                                        leaf_cache,
+                                    )
+                                    match processed {
+                                        Option.None => {
+                                            client_reg[tslot] = false
+                                            client_want[tslot] = std.sys.Interest.empty()
+                                            up_reg[tslot] = false
+                                            up_want[tslot] = std.sys.Interest.empty()
+                                            timers.set(tslot, Option.None)
+                                            gens[tslot] = loop_next_gen(gens[tslot])
+                                            free.push(tslot)
+                                        }
+                                        Option.Some(next) => {
+                                            let synced: LoopConn = apply_loop_interest(
+                                                move next,
+                                                tslot,
+                                                gen,
+                                                cfg.proxy.relay_idle_timeout_ms,
+                                                mut poller,
+                                                mut client_reg,
+                                                mut client_want,
+                                                mut up_reg,
+                                                mut up_want,
+                                                mut timers,
+                                            )
+                                            let old = std.mem.replace<Option<LoopConn>>(mut conns[tslot], Option.Some(move synced))
+                                            match move old {
+                                                Option.None => {}
+                                                Option.Some(old_conn) => close_loop_conn(audit, move old_conn),
                                             }
                                         }
                                     }
-                                    dead => {
-                                        close_loop_conn(audit, move dead)
-                                        client_reg[tslot] = false
-                                        client_want[tslot] = std.sys.Interest.empty()
-                                        up_reg[tslot] = false
-                                        up_want[tslot] = std.sys.Interest.empty()
-                                        gens[tslot] = loop_next_gen(gens[tslot])
-                                        free.push(tslot)
-                                    }
+                                } else {
+                                    close_loop_conn(audit, move conn)
+                                    client_reg[tslot] = false
+                                    client_want[tslot] = std.sys.Interest.empty()
+                                    up_reg[tslot] = false
+                                    up_want[tslot] = std.sys.Interest.empty()
+                                    gens[tslot] = loop_next_gen(gens[tslot])
+                                    free.push(tslot)
                                 }
                             }
                         }
