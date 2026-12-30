@@ -18,12 +18,15 @@ d=$(mktemp -d "${TMPDIR:-/tmp}/heme-proxy-smoke.XXXXXX")
 echo_pid=""
 proxy_pid=""
 enforce_pid=""
+wildcard_pid=""
 cleanup() {
   [[ -n "$proxy_pid" ]] && kill -TERM "$proxy_pid" 2>/dev/null || true
   [[ -n "$enforce_pid" ]] && kill -TERM "$enforce_pid" 2>/dev/null || true
+  [[ -n "$wildcard_pid" ]] && kill -TERM "$wildcard_pid" 2>/dev/null || true
   [[ -n "$echo_pid" ]] && kill "$echo_pid" 2>/dev/null || true
   wait "$proxy_pid" 2>/dev/null || true
   wait "$enforce_pid" 2>/dev/null || true
+  wait "$wildcard_pid" 2>/dev/null || true
   wait "$echo_pid" 2>/dev/null || true
   rm -rf "$d"
 }
@@ -431,4 +434,51 @@ if curl -sS --max-time 2 --cacert "$d/ca/ca.crt" --connect-to "localhost:${targe
   exit 1
 fi
 echo "ok   stopped proxy blocks redirected curl"
+
+# Wildcard-only gate: no concrete host is prewarmed, so the first HTTPS request must wait for the
+# async DNS cache before the MITM handshake instead of racing into 503 dns_unavailable.
+wild_https=19446
+wild_http=19083
+wild_metrics=19093
+cat >"$d/wildcard.toml" <<EOF
+[proxy]
+http_listen = "127.0.0.1:${wild_http}"
+https_listen = "127.0.0.1:${wild_https}"
+max_request_body_bytes = 1048576
+upstream_response_header_timeout_ms = 60000
+upstream_deny_cidrs = ["10.0.0.0/8", "169.254.169.254/32", "fd00:ec2::254/128"]
+
+[tls]
+ca_cert = "$d/ca/ca.crt"
+ca_key = "$d/ca/ca.key"
+leaf_expiry_hours = 72
+upstream_ca = "$d/ca/ca.crt"
+
+[metrics]
+listen = "127.0.0.1:${wild_metrics}"
+
+[log]
+level = "info"
+
+[gate]
+warn = false
+default = "deny"
+[[gate.rule]]
+host = "*"
+action = "allow"
+EOF
+"$proxy" --config "$d/wildcard.toml" >"$d/wildcard.log" 2>&1 &
+wildcard_pid=$!
+for _ in $(seq 1 80); do
+  if curl -fsS --max-time 0.2 "http://127.0.0.1:${wild_metrics}/metrics" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+wild_out=$(curl -sS --max-time 5 --cacert "$d/ca/ca.crt" \
+  --connect-to "localhost:${target_port}:127.0.0.1:${wild_https}" \
+  "https://localhost:${target_port}/health" || true)
+grep -Fq '"path": "/health"' <<<"$wild_out"
+echo "ok   wildcard-only first HTTPS request waits for async DNS"
+kill -TERM "$wildcard_pid" 2>/dev/null || true
+wait "$wildcard_pid" 2>/dev/null || true
+wildcard_pid=""
 echo "summary: ok"
