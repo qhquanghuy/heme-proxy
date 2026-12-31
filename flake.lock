@@ -1,5 +1,24 @@
 {
   "nodes": {
+    "blood-nix": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798626066,
+        "narHash": "sha256-31cRYg2aDdFtM1wdOZkId6vcKxAVZjmUSrvDrNwjRSw=",
+        "rev": "3cc99310b739208e63d6e4b38e6e0be368af7a5d",
+        "revCount": 43,
+        "type": "tarball",
+        "url": "https://api.flakehub.com/f/pinned/grisetio/blood-nix/0.9.0/01a2c678-bb8e-7b90-a34f-e748a504806c/source.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://flakehub.com/f/grisetio/blood-nix/0.%2A"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1798133650,
@@ -18,6 +37,7 @@
     },
     "root": {
       "inputs": {
+        "blood-nix": "blood-nix",
         "nixpkgs": "nixpkgs"
       }
     }
