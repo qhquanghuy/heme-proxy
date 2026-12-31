@@ -665,3 +665,34 @@ test "aws sso optional session and endpoint overrides parse and validate" {
     assert rejects_config(std.text.replace(base, "role_name = \"DeveloperAccess\"", "role_name = \"DeveloperAccess\"\nportal_url = \"http://insecure/portal\""))
     assert rejects_config(std.text.replace(base, "role_name = \"DeveloperAccess\"", "role_name = \"DeveloperAccess\"\nsession_name = \"\""))
 }
+
+test "basic pattern parses on header targets and rejects non-header or multi-variant shapes" {
+    let auth_block: str = "
+[[auth]]
+name = \"github\"
+match = { host = \"*.github.com\", require_tls = true }
+[auth.put]
+target = { header = \"authorization\" }
+pattern = { basic = \"heme-proxy-dummy-github-token\" }
+on_missing = \"ignore\"
+source = { type = \"file\", path = \"/run/credentials/heme-proxy-personal.service/github-user-token\", ttl = \"1m\" }
+"
+    let cfg: Config = parse_config("${minimal_header()}${auth_block}")?
+    assert cfg.auths.len() == 1u64
+    match cfg.auths[0].attach {
+        .Put { put } => match put.pattern {
+            .Basic { dummy } => assert dummy == "heme-proxy-dummy-github-token",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let all_headers: str = std.text.replace(auth_block, "target = { header = \"authorization\" }", "target = { all_headers = true }")
+    let ok_all: Config = parse_config("${minimal_header()}${all_headers}")?
+    assert ok_all.auths.len() == 1u64
+    assert rejects_syntax_config("${minimal_header()}${std.text.replace(auth_block, "target = { header = \"authorization\" }", "target = { query = \"auth\" }")}")
+    assert rejects_syntax_config("${minimal_header()}${std.text.replace(auth_block, "target = { header = \"authorization\" }", "target = { query_string = true }")}")
+    assert rejects_syntax_config("${minimal_header()}${std.text.replace(auth_block, "pattern = { basic = \"heme-proxy-dummy-github-token\" }", "pattern = { basic = \"heme-proxy-dummy-github-token\", literal = \"x\" }")}")
+    assert rejects_syntax_config("${minimal_header()}${std.text.replace(auth_block, "pattern = { basic = \"heme-proxy-dummy-github-token\" }", "pattern = { basic = \"\" }")}")
+    assert rejects_syntax_config("${minimal_header()}${std.text.replace(auth_block, "pattern = { basic = \"heme-proxy-dummy-github-token\" }", "pattern = { basic = \"d\", whole = true }")}")
+    assert rejects_syntax_config("${minimal_header()}${std.text.replace(auth_block, "pattern = { basic = \"heme-proxy-dummy-github-token\" }", "pattern = { basic = \"d\", bogus = true }")}")
+}

@@ -314,6 +314,42 @@ pub fn set_header_whole(headers: Vec<Header>, name: str, value: str) -> Vec<Head
     out
 }
 
+/// RFC 7617 swap: Basic base64(user:dummy) -> Basic base64(user:replacement).
+/// Non-Basic, undecodable, colon-less, or password-mismatched values are untouched.
+pub fn swap_basic_value(value: str, dummy: str, replacement: str) -> (str, u64) {
+    if value.len() <= 6u64 { return (value.clone(), 0u64) }
+    let prefix: str = value[0u64..6u64]
+    if std.text.lower(prefix) != "basic " { return (value.clone(), 0u64) }
+    let payload: str = value[6u64..]
+    let decoded: Option<str> = try {
+        let bytes: Vec<u8> = std.enc.base64_decode_vec(payload, std.enc.Base64.Standard)?
+        Option.Some(std.bytes.to_str(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match decoded {
+        Option.None => (value.clone(), 0u64),
+        Option.Some(pair) => {
+            let parts: Option<std.text.Pair> = try {
+                Option.Some(std.text.split_once(pair, ":")?)
+            } catch {
+                NotFound {} => Option.None,
+            }
+            match parts {
+                Option.None => (value.clone(), 0u64),
+                Option.Some(p) => {
+                    if p.after != dummy {
+                        return (value.clone(), 0u64)
+                    }
+                    let combined: str = "${p.before}:${replacement}"
+                    let encoded: str = std.enc.base64_str(std.bytes.of_str(combined).view_of(), std.enc.Base64.Standard)
+                    ("Basic ${encoded}", 1u64)
+                }
+            }
+        }
+    }
+}
+
 pub fn apply_put_headers(
     headers: Vec<Header>,
     target: Target,
@@ -340,6 +376,21 @@ pub fn apply_put_headers(
                 }
                 (out, count)
             }
+            .Basic { dummy } => {
+                let out: Vec<Header> = Vec.new()
+                let count: u64 = 0u64
+                for i in 0..headers.len() {
+                    let h: Header = headers[i]
+                    if header_name_eq(h.name, name) {
+                        let (replaced, n): (str, u64) = swap_basic_value(h.value, dummy, formatted)
+                        count = count + n
+                        out.push(Header { name: h.name.clone(), value: replaced })
+                    } else {
+                        out.push(Header { name: h.name.clone(), value: h.value.clone() })
+                    }
+                }
+                (out, count)
+            }
         },
         .AllHeaders => match pattern_kind {
             .Whole => (headers.clone(), 0u64),
@@ -349,6 +400,17 @@ pub fn apply_put_headers(
                 for i in 0..headers.len() {
                     let h: Header = headers[i]
                     let (replaced, n): (str, u64) = replace_all(h.value, dummy, formatted)
+                    count = count + n
+                    out.push(Header { name: h.name.clone(), value: replaced })
+                }
+                (out, count)
+            }
+            .Basic { dummy } => {
+                let out: Vec<Header> = Vec.new()
+                let count: u64 = 0u64
+                for i in 0..headers.len() {
+                    let h: Header = headers[i]
+                    let (replaced, n): (str, u64) = swap_basic_value(h.value, dummy, formatted)
                     count = count + n
                     out.push(Header { name: h.name.clone(), value: replaced })
                 }
@@ -422,10 +484,12 @@ pub fn apply_put_query(
                 }
                 (std.text.join(out, "&"), count)
             }
+            .Basic { .. } => (query.clone(), 0u64),
         },
         .QueryString => match pattern_kind {
             .Literal { dummy } => replace_all(query, dummy, encoded),
             .Whole => (query.clone(), 0u64),
+            .Basic { .. } => (query.clone(), 0u64),
         },
         _ => (query.clone(), 0u64),
     }
@@ -480,6 +544,7 @@ pub fn apply_put(
     let whole: bool = match pattern {
         .Whole => true,
         .Literal { .. } => false,
+        .Basic { .. } => false,
     }
     if !whole && count == 0u64 {
         match put.on_missing {

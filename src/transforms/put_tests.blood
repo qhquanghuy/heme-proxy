@@ -521,3 +521,252 @@ test "shared file cache serves stale peeks while background refresh updates" {
         assert peek_put_cache(cache, "s1") is Option.Some { value: "v2" }
     }
 }
+
+priv fn b64(text: str) -> str {
+    std.enc.base64_str(std.bytes.of_str(text).view_of(), std.enc.Base64.Standard)
+}
+
+test "Basic pattern RFC 7617 round-trip and scheme case-insensitivity" {
+    let rfc: str = "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+    assert b64("Aladdin:open sesame") == rfc
+    let put: Put = put_for(
+        Target.Header { name: "authorization" },
+        Pattern.Basic { dummy: "open sesame" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let trace: AuditTrace = AuditTrace.empty()
+    let (out, outcome): (Req, Outcome) = apply_put(
+        "github",
+        put.clone(),
+        "real-secret",
+        move req_headers_query([s_header("Authorization", "Basic ${rfc}")], ""),
+        mut trace,
+    )
+    assert outcome is Outcome.Continue
+    assert out.headers[0].value == "Basic ${b64("Aladdin:real-secret")}"
+
+    let trace2: AuditTrace = AuditTrace.empty()
+    let (out2, outcome2): (Req, Outcome) = apply_put(
+        "github",
+        put,
+        "real-secret",
+        move req_headers_query([s_header("Authorization", "bAsIc ${b64("x-access-token:open sesame")}")], ""),
+        mut trace2,
+    )
+    assert outcome2 is Outcome.Continue
+    assert out2.headers[0].value == "Basic ${b64("x-access-token:real-secret")}"
+}
+
+test "Basic pattern matches dummy password exactly and preserves username" {
+    let (v1, n1): (str, u64) = swap_basic_value("Basic ${b64("user:open sesame")}", "open", "real")
+    assert n1 == 0u64
+    assert v1 == "Basic ${b64("user:open sesame")}"
+    let (v2, n2): (str, u64) = swap_basic_value("Basic ${b64("user:dummyx")}", "dummy", "real")
+    assert n2 == 0u64
+    let (v3, n3): (str, u64) = swap_basic_value("Basic ${b64("user:xdummy")}", "dummy", "real")
+    assert n3 == 0u64
+    let (v4, n4): (str, u64) = swap_basic_value("Basic ${b64("user:a:b")}", "a:b", "raw-token")
+    assert n4 == 1u64
+    assert v4 == "Basic ${b64("user:raw-token")}"
+}
+
+test "Basic pattern leaves non-Basic undecodable and colon-less values untouched" {
+    let (a, na): (str, u64) = swap_basic_value("Bearer dummy", "dummy", "real")
+    assert na == 0u64 && a == "Bearer dummy"
+    let (b, nb): (str, u64) = swap_basic_value("Basic !!!dummy!!!", "dummy", "real")
+    assert nb == 0u64 && b == "Basic !!!dummy!!!"
+    let (c, nc): (str, u64) = swap_basic_value("Basic ${b64("nocolon")}", "dummy", "real")
+    assert nc == 0u64 && c == "Basic ${b64("nocolon")}"
+    let (d, nd): (str, u64) = swap_basic_value("Basic ", "dummy", "real")
+    assert nd == 0u64 && d == "Basic "
+    let put: Put = put_for(
+        Target.Header { name: "authorization" },
+        Pattern.Basic { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Ignore,
+    )
+    let trace: AuditTrace = AuditTrace.empty()
+    let (out, outcome): (Req, Outcome) = apply_put(
+        "github",
+        put,
+        "real",
+        move req_headers_query([s_header("Authorization", "Bearer dummy")], ""),
+        mut trace,
+    )
+    assert outcome is Outcome.Continue
+    assert out.headers[0].value == "Bearer dummy"
+    assert trace.records[0].annotations[0].value == "skip"
+}
+
+test "Basic pattern on_missing matrix" {
+    let fail_put: Put = put_for(
+        Target.Header { name: "authorization" },
+        Pattern.Basic { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let ignore_put: Put = put_for(
+        Target.Header { name: "authorization" },
+        Pattern.Basic { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Ignore,
+    )
+    let all_fail: Put = put_for(
+        Target.AllHeaders,
+        Pattern.Basic { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let all_ignore: Put = put_for(
+        Target.AllHeaders,
+        Pattern.Basic { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Ignore,
+    )
+    let req_bad: Req = req_headers_query([s_header("Authorization", "Basic ${b64("u:wrong")}")], "")
+    let t1: AuditTrace = AuditTrace.empty()
+    let (_, o1): (Req, Outcome) = apply_put("h", fail_put.clone(), "real", move req_bad, mut t1)
+    assert o1 is Outcome.Reject { status: 403u16, reason: "secret_required" }
+    assert t1.records[0].action == "reject"
+    assert t1.records[0].annotations[0].value == "secret_required"
+    let t2: AuditTrace = AuditTrace.empty()
+    let (r2, o2): (Req, Outcome) = apply_put(
+        "h",
+        ignore_put.clone(),
+        "real",
+        move req_headers_query([s_header("Authorization", "Basic ${b64("u:wrong")}")], ""),
+        mut t2,
+    )
+    assert o2 is Outcome.Continue
+    assert r2.headers[0].value == "Basic ${b64("u:wrong")}"
+    assert t2.records[0].annotations[0].value == "skip"
+    let t3: AuditTrace = AuditTrace.empty()
+    let (_, o3): (Req, Outcome) = apply_put(
+        "a",
+        all_fail,
+        "real",
+        move req_headers_query([s_header("Authorization", "Bearer x")], ""),
+        mut t3,
+    )
+    assert o3 is Outcome.Reject { status: 403u16, reason: "secret_required" }
+    let t4: AuditTrace = AuditTrace.empty()
+    let (r4, o4): (Req, Outcome) = apply_put(
+        "a",
+        all_ignore,
+        "real",
+        move req_headers_query([s_header("Authorization", "Bearer x")], ""),
+        mut t4,
+    )
+    assert o4 is Outcome.Continue
+    assert r4.headers[0].value == "Bearer x"
+    let t5: AuditTrace = AuditTrace.empty()
+    let (ok, o5): (Req, Outcome) = apply_put(
+        "h",
+        fail_put,
+        "real",
+        move req_headers_query([s_header("Authorization", "Basic ${b64("u:dummy")}")], ""),
+        mut t5,
+    )
+    assert o5 is Outcome.Continue
+    assert ok.headers[0].value == "Basic ${b64("u:real")}"
+}
+
+test "Basic pattern swaps multiple scoped headers and ignores unscoped ones" {
+    let req: Req = req_headers_query(
+        [
+            s_header("Authorization", "Basic ${b64("u1:dummy")}"),
+            s_header("Authorization", "Basic ${b64("u2:dummy")}"),
+            s_header("Authorization", "Bearer dummy"),
+            s_header("X-Other", "Basic ${b64("u3:dummy")}"),
+        ],
+        "",
+    )
+    let named: Put = put_for(
+        Target.Header { name: "authorization" },
+        Pattern.Basic { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let trace: AuditTrace = AuditTrace.empty()
+    let (out, outcome): (Req, Outcome) = apply_put("m", named, "real", move req, mut trace)
+    assert outcome is Outcome.Continue
+    assert out.headers[0].value == "Basic ${b64("u1:real")}"
+    assert out.headers[1].value == "Basic ${b64("u2:real")}"
+    assert out.headers[2].value == "Bearer dummy"
+    assert out.headers[3].value == "Basic ${b64("u3:dummy")}"
+
+    let req2: Req = req_headers_query(
+        [s_header("X-A", "Basic ${b64("u1:dummy")}"), s_header("X-B", "Bearer dummy")],
+        "",
+    )
+    let all: Put = put_for(
+        Target.AllHeaders,
+        Pattern.Basic { dummy: "dummy" },
+        tpl_value(),
+        OnMissing.Fail,
+    )
+    let trace2: AuditTrace = AuditTrace.empty()
+    let (out2, outcome2): (Req, Outcome) = apply_put("a", all, "real", move req2, mut trace2)
+    assert outcome2 is Outcome.Continue
+    assert out2.headers[0].value == "Basic ${b64("u1:real")}"
+    assert out2.headers[1].value == "Bearer dummy"
+}
+
+test "Basic audit lines never contain resolved values" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    for _ in 0..12 {
+        let secret: str = "real-basic-${rng.below(1_000_000_000u64)}-${seed}"
+        let put: Put = put_for(
+            Target.Header { name: "authorization" },
+            Pattern.Basic { dummy: "heme-proxy-dummy" },
+            tpl_value(),
+            OnMissing.Fail,
+        )
+        let trace: AuditTrace = AuditTrace.empty()
+        let (_, outcome): (Req, Outcome) = apply_put(
+            "github",
+            put,
+            secret,
+            move req_headers_query(
+                [s_header("Authorization", "Basic ${b64("x-access-token:heme-proxy-dummy")}")],
+                "",
+            ),
+            mut trace,
+        )
+        assert outcome is Outcome.Continue
+        let line: str = format_entry("example.com", "GET", "/x", trace, 200u16, 1u64, "")
+        assert !std.text.contains(line, secret)
+        assert !std.text.contains(line, b64("x-access-token:${secret}"))
+        assert !std.text.contains(line, "heme-proxy-dummy")
+        assert std.text.contains(line, "\"name\":\"github\"")
+        assert std.text.contains(line, "\"action\":\"put\"")
+    }
+}
+
+priv fn rand_alnum(mut rng: std.rand.Rng, min_len: u64, max_len: u64) -> str {
+    let alphabet: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._"
+    let n: u64 = min_len + rng.below(max_len - min_len + 1u64)
+    let out: str = ""
+    for _ in 0..n {
+        let idx: u64 = rng.below(alphabet.len())
+        out.push(alphabet[idx..idx + 1u64])
+    }
+    out
+}
+
+test "Basic random user and password round-trips" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    for _ in 0..16 {
+        let user: str = rand_alnum(mut rng, 1u64, 12u64)
+        let pass: str = rand_alnum(mut rng, 1u64, 16u64)
+        let dummy: str = "dummy-${rng.below(100_000u64)}"
+        let secret: str = "secret-${rng.below(100_000u64)}"
+        let (swapped, n): (str, u64) = swap_basic_value("Basic ${b64("${user}:${dummy}")}", dummy.clone(), secret.clone())
+        assert n == 1u64
+        assert swapped == "Basic ${b64("${user}:${secret}")}"
+        let (untouched, n2): (str, u64) = swap_basic_value("Basic ${b64("${user}:${dummy}-extra")}", dummy.clone(), secret.clone())
+        assert n2 == 0u64
+        assert untouched == "Basic ${b64("${user}:${dummy}-extra")}"
+    }
+}

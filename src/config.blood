@@ -61,6 +61,7 @@ pub enum Target {
 pub enum Pattern {
     Whole,
     Literal { dummy: str },
+    Basic { dummy: str },
 }
 
 @derive(std.Eq)
@@ -478,7 +479,7 @@ priv fn parse_target(v: toml.Value, ctx: str) -> Target fails { ConfigError } {
 }
 
 priv fn parse_pattern(v: toml.Value, ctx: str) -> Pattern fails { ConfigError } {
-    check_keys(v, ctx, ["whole", "literal"])?
+    check_keys(v, ctx, ["whole", "literal", "basic"])?
     let count: u64 = 0u64
     let out: Option<Pattern> = Option.None
     match v.get("whole") {
@@ -498,6 +499,15 @@ priv fn parse_pattern(v: toml.Value, ctx: str) -> Pattern fails { ConfigError } 
             let dummy: str = req_str(v, "literal", ctx)?
             if dummy.len() == 0u64 { fail cfg_fail("$ctx.literal: must not be empty") }
             out = Option.Some(Pattern.Literal { dummy })
+        }
+        Option.None => {}
+    }
+    match v.get("basic") {
+        Option.Some(_) => {
+            count = count + 1u64
+            let dummy: str = req_str(v, "basic", ctx)?
+            if dummy.len() == 0u64 { fail cfg_fail("$ctx.basic: must not be empty") }
+            out = Option.Some(Pattern.Basic { dummy })
         }
         Option.None => {}
     }
@@ -616,7 +626,16 @@ priv fn parse_put(v: toml.Value, ctx: str) -> Put fails { ConfigError } {
         match pattern {
             .Whole => fail cfg_fail("$ctx.pattern: whole pattern requires header or query target"),
             .Literal { .. } => {}
+            .Basic { .. } => {}
         }
+    }
+    match pattern {
+        .Basic { .. } => match target {
+            .Header { .. } => {}
+            .AllHeaders => {}
+            _ => fail cfg_fail("$ctx.pattern: basic pattern requires header target"),
+        },
+        _ => {}
     }
     let format_text: str = opt_str(v, "format", "{value}")
     let replacement: Tpl = parse_template(format_text, ["value"], "$ctx.format")?
